@@ -58,7 +58,7 @@ public:
         hasWritten(len);
     }
 
-    ssize_t readFd(int fd, int* sacedErrno);
+    ssize_t readFd(int fd, int* savedErrno);
     ////
 
 private:
