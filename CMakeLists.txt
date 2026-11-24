@@ -1,5 +1,6 @@
 cmake_minimum_required(VERSION 3.16)
 project(cpp-reactor-server LANGUAGES CXX)
+find_package(Threads REQUIRED)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -12,6 +13,7 @@ include_directories(${CMAKE_SOURCE_DIR}/include)
 
 add_library(reactor_net
     src/base/Buffer.cpp
+    src/base/ThreadPool.cpp
     src/net/Channel.cpp
     src/net/EpollPoller.cpp
     src/net/EventLoop.cpp
@@ -45,3 +47,8 @@ target_link_libraries(echo_reactor PRIVATE reactor_net)
 
 add_executable(day9_echo_client examples/day9_echo_client.cpp)
 target_link_libraries(day9_echo_client PRIVATE reactor_net)
+
+target_link_libraries(reactor_net PUBLIC Threads::Threads)
+
+add_executable(day10_threadpool_test examples/day10_threadpool_test.cpp)
+target_link_libraries(day10_threadpool_test PRIVATE reactor_net)
