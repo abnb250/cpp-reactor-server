@@ -91,7 +91,7 @@ void TcpConnection::sendInLoop(const char* data, size_t len){
         nwrote = ::send(fd_, data, len, MSG_NOSIGNAL);
         if(nwrote < 0){
             nwrote = 0;
-            if(errno != EAGAIN || errno != EWOULDBLOCK || errno != EINTR){
+            if(errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR){
                 handleError();
                 return;
             }
@@ -122,7 +122,7 @@ void TcpConnection::handleWrite(){
         }
     }
     else if(n < 0){
-        if(errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
+        if(errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
             handleError();
     }
 }
