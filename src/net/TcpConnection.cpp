@@ -60,7 +60,7 @@ void TcpConnection::shutdown(){
     TcpConnectionPtr guard = shared_from_this();
     if(connected_) handleClose();
 }
-
+//
 void TcpConnection::handleRead(){
     TcpConnectionPtr guard = shared_from_this();
 
@@ -77,7 +77,7 @@ void TcpConnection::handleRead(){
         handleError();
     }
 }
-
+//
 void TcpConnection::send(const std::string& data){
     if(!connected_) return;
     sendInLoop(data.data(), data.size());
@@ -91,7 +91,7 @@ void TcpConnection::sendInLoop(const char* data, size_t len){
         nwrote = ::send(fd_, data, len, MSG_NOSIGNAL);
         if(nwrote < 0){
             nwrote = 0;
-            if(errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR){
+            if(errno != EAGAIN || errno != EWOULDBLOCK || errno != EINTR){
                 handleError();
                 return;
             }
@@ -104,7 +104,7 @@ void TcpConnection::sendInLoop(const char* data, size_t len){
     }
 
 }
-
+//
 void TcpConnection::handleWrite(){
     TcpConnectionPtr guard = shared_from_this();
 
