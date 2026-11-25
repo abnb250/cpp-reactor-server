@@ -1,1 +1,0 @@
-/usr/bin/c++ -fsanitize=thread -g -O1 -Wall -Wextra -g -O0 -fsanitize=address,undefined -fsanitize=thread -fsanitize=address,undefined CMakeFiles/day5_epoll_test.dir/examples/day5_epoll_test.cpp.o -o bin/day5_epoll_test  libreactor_net.a 

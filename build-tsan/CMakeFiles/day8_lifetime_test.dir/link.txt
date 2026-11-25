@@ -1,1 +1,0 @@
-/usr/bin/c++ -fsanitize=thread -g -O1 -Wall -Wextra -g -O0 -fsanitize=address,undefined -fsanitize=thread -fsanitize=address,undefined CMakeFiles/day8_lifetime_test.dir/examples/day8_lifetime_test.cpp.o -o bin/day8_lifetime_test  libreactor_net.a 
