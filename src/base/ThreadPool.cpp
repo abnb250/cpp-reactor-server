@@ -46,6 +46,7 @@ bool ThreadPool::enqueue(std::function<void()> task){
     return true;
 }
 
+
 std::size_t ThreadPool::pendingTasks() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return tasks_.size();
@@ -54,28 +55,28 @@ std::size_t ThreadPool::pendingTasks() const {
 void ThreadPool::workerLoop(std::size_t index) {
     
     std::string tname = name_ + "-" + std::to_string(index);
-    if(tname.size() > 15) tname.resize(15);
+    if(tname.size() > 15) tname.reserve(15);
     ::pthread_setname_np(::pthread_self(), tname.c_str());
 
     for(;;){
         std::function<void()> task;
         {
             std::unique_lock<std::mutex> lock(mutex_);
-            notEmpty_.wait(lock, [this]{return !running_ || !tasks_.empty();});
+            notEmpty_.wait(lock, [this] {return !running_ || !tasks_.empty(); });
             if(!running_ && tasks_.empty()) return;
-            task = std::move(tasks_.front());
+            task = tasks_.front();
             tasks_.pop_front();
         }
         try{
             task();
         }
-        catch(const std::exception& e) {
-            std::fprintf(stderr, "[threadpool:%s] task threw: %s\n", 
-                        name_.c_str(), e.what());
+        catch(const std::exception& e){
+            std::fprintf(stderr, "[threadpool:%s] threw : %s\n",
+                        tname.c_str(), e.what());
         }
         catch(...){
-            std::fprintf(stderr, "[threadpool:%s] task threw unknown exception\n",
-                        name_.c_str());
+            std::fprintf(stderr, "[threadpool:%s] threw unknown exception\n",
+                        tname.c_str());
         }
     }
 }

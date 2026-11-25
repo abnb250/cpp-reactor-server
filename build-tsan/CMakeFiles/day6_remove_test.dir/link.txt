@@ -1,0 +1,1 @@
+/usr/bin/c++ -fsanitize=thread -g -O1 -Wall -Wextra -g -O0 -fsanitize=address,undefined -fsanitize=thread -fsanitize=address,undefined CMakeFiles/day6_remove_test.dir/examples/day6_remove_test.cpp.o -o bin/day6_remove_test  libreactor_net.a 

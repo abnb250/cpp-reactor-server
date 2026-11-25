@@ -1,0 +1,2 @@
+/usr/bin/ar qc libreactor_net.a CMakeFiles/reactor_net.dir/src/base/Buffer.cpp.o CMakeFiles/reactor_net.dir/src/base/ThreadPool.cpp.o CMakeFiles/reactor_net.dir/src/net/Channel.cpp.o CMakeFiles/reactor_net.dir/src/net/EpollPoller.cpp.o CMakeFiles/reactor_net.dir/src/net/EventLoop.cpp.o CMakeFiles/reactor_net.dir/src/net/Acceptor.cpp.o CMakeFiles/reactor_net.dir/src/net/TcpConnection.cpp.o
+/usr/bin/ranlib libreactor_net.a

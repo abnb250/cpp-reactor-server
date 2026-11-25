@@ -1,0 +1,1 @@
+/usr/bin/c++ -fsanitize=thread -g -O1 -Wall -Wextra -g -O0 -fsanitize=address,undefined -fsanitize=thread -fsanitize=address,undefined CMakeFiles/day10_threadpool_test.dir/examples/day10_threadpool_test.cpp.o -o bin/day10_threadpool_test  libreactor_net.a 

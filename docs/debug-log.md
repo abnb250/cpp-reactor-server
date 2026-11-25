@@ -258,3 +258,31 @@ Day 8 的 echo 在字节层面是透明的（8 + 1403 拼起来仍然正确）�
 ### 验证
 splitMs=20 的半包压测 20 条全 ok；服务端 lines 计数 = 消息条数（不是事件次数）；
 strace 确认 EPOLL_CTL_DEL 在 close 之前且 close 只出现一次；40 个短连接后 fd 数回落。
+
+---
+
+## Day 10: 任务抛异常导致整个服务器进程 abort
+
+### 现象
+线程池测试里提交一个 throw std::runtime_error 的任务，
+进程直接输出 "terminate called after throwing an instance of 'std::runtime_error'"
+并 Aborted (core dumped)，后续任务一条都没执行，客户端全部断线。
+
+### 定位
+workerLoop 里直接调用 task()，异常穿过线程函数。
+C++ 标准规定异常逃出线程入口会调用 std::terminate，
+所以这不是"单个任务失败"，而是"整个进程被干掉"。
+另外排查时还发现两个连带问题：
+1) stop() 若先 clear 队列再 join，已受理的任务会丢；
+2) 若在持锁状态下 join，worker 拿不到锁看停止位，进程死锁。
+
+### 修复
+1) workerLoop 内用 try/catch(const std::exception&) + catch(...) 兜住所有异常；
+2) stop() 改为"排空"语义：置位后 notify_all，worker 直到队列空才退出；
+3) 置位在锁内，notify/join 在锁外；任务体在锁外执行，支持任务内再提交；
+4) enqueue 返回 bool，停止后明确拒收，不静默吞任务。
+
+### 验证
+10 万任务计数精确 100000；停止后 enqueue 返回 false；
+抛异常后下一条任务照跑；任务内再提交不死锁；TSan 无 data race。
+EOF

@@ -137,3 +137,17 @@ strace -f -e trace=epoll_ctl,epoll_wait,accept4,readv,sendto,close \
 | `Buffer::readFd` | `readv(5, [{iov_len=1024}, {iov_len=65536}], 2)` |
 | `echo 回写` | `sendto(5, "c01-#0001:...", 1411, MSG_NOSIGNAL, ...)` |
 | `handleClose` | `epoll_ctl(4, EPOLL_CTL_DEL, 5, NULL) = 0` 然后 `close(5) = 0` |
+
+
+## 10. 线程池（Day 10）
+
+- 定位：`base/ThreadPool`，纯计算任务的执行器；不认识 socket / EventLoop / 业务协议。
+- 结构：`deque<std::function<void()>>` + `mutex` + `condition_variable` + N 条 worker。
+- 提交：`enqueue(task)` 返回 bool（受理/拒收）；`submit(f, args...)` 返回 `future`，值或异常都能拿回。
+- 关停：`stop()` 置 `running_ = false` → `notify_all` → 队列排空后各 worker 退出 → `join`；`stop()` 幂等，析构自动调用。
+- 临界区：锁只包住“碰队列”的几行；任务体在锁外执行（并发度 + 允许任务内再提交）。
+- 边界铁律：
+  1. 池线程不得直接操作 fd / Channel / TcpConnection；
+  2. 结果回投必须经 owner EventLoop（Day 13 的 `runInLoop + eventfd`）；
+  3. 绝不在 EventLoop 线程里 `future.get()`。
+- 已知限制：队列无界（生产快于消费会涨内存，Day 14 压测后加有界 + 拒绝策略）；线程数固定，无动态扩缩容。
