@@ -21,6 +21,8 @@ public:
     EpollPoller();
     ~EpollPoller();
 
+    int epfd() const {return epfd_; }
+
     void updateChannel(Channel* channel);
     void removeChannel(Channel* channel);
 

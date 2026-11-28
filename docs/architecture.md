@@ -151,3 +151,31 @@ strace -f -e trace=epoll_ctl,epoll_wait,accept4,readv,sendto,close \
   2. 结果回投必须经 owner EventLoop（Day 13 的 `runInLoop + eventfd`）；
   3. 绝不在 EventLoop 线程里 `future.get()`。
 - 已知限制：队列无界（生产快于消费会涨内存，Day 14 压测后加有界 + 拒绝策略）；线程数固定，无动态扩缩容。
+
+
+## 11. 主从 Reactor（Day 11）
+
+- 当前形态：**1 个 base loop（主线程）+ N 个 sub loop（N 根线程）**，连接读写最终由 sub loop 承担（Day 12 接线）。
+- `EventLoop`：一个 loop 一根线程，`threadId_` 构造时确定；跨线程调用直接 `abort`。
+- `EventLoopThread`：在子线程栈上构造 `EventLoop`；`startLoop()` 等“就绪”才返回；`quit/join` 分离。
+- `EventLoopThreadPool`：批量启动 N 个 sub loop，`getNextLoop()` 轮询分配，`stop()` 先全 quit 再全 join。
+
+```mermaid
+graph TD
+    M["base loop（main 线程）"] --> P["EventLoopThreadPool"]
+    P --> L0["sub-0 EventLoop<br/>epfd=X, epoll_wait"]
+    P --> L1["sub-1 EventLoop<br/>epfd=Y, epoll_wait"]
+    P --> L2["sub-2 EventLoop<br/>epfd=Z, epoll_wait"]
+    M -.->|"getNextLoop() 轮询"| L1
+```
+
+| 规矩 | 原因 |
+| --- | --- |
+| 一个连接只属于一个 sub loop，永不迁移 | 迁移要动两套 `channels_` 与 Channel 注册，收益远小于风险 |
+| 池只被 base 线程使用（`next_` 不加锁） | 分配动作天然在主线程，锁是多余的 |
+| `stop()` 先全 quit 再全 join | 把 N × 1s 压成 1 × 1s |
+| `stop()` 后 `loops_` 必须清空 | EventLoop 在 sub 线程栈上，线程退出后指针失效 |
+
+- 已知债：`quit()` 后最多 1s 才退出（`epoll_wait` 超时 1000ms）。Day 13 用 `eventfd` 唤醒，把超时改回 `-1`。
+- 已知债：还没有跨线程投递（`runInLoop/queueInLoop`）。Day 13 补，届时“池线程计算结果回投 owner loop”才成立。
+- 下一步（Day 12）：主线程 `Acceptor` 接受连接，`getNextLoop()` 选 loop，把 connfd 的注册动作放到目标 loop 上执行。

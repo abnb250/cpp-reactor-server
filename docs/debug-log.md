@@ -286,3 +286,63 @@ C++ 标准规定异常逃出线程入口会调用 std::terminate，
 10 万任务计数精确 100000；停止后 enqueue 返回 false；
 抛异常后下一条任务照跑；任务内再提交不死锁；TSan 无 data race。
 EOF
+
+---
+
+## Day 11: EventLoop 在主线程构造、在子线程运行，第一行就 abort
+
+### 现象
+按直觉写了 EventLoop loop; std::thread t([&]{ loop.loop(); });
+线程一启动就打印
+[FATAL] EventLoop(epfd=4) used from wrong thread
+并 Aborted (core dumped)。
+把 assertInLoopThread() 临时注释掉之后程序"能跑"，但几秒后随机崩溃，
+栈顶在 EpollPoller::poll 的 channels_.find。
+
+### 定位
+EventLoop 的 threadId_ 在构造函数里写下，等于"谁构造它"。
+在主线程构造、子线程运行，isInLoopThread() 恒为 false。
+注释掉断言后，两件事同时发生：
+1) 主线程拿着 loop_ 指针去 updateChannel（Day 12 的分发逻辑会这么做）；
+2) 子线程在 channels_ 里 find。
+unordered_map 被两根线程同时读写，插入触发 rehash 时读到半截指针，随机崩溃。
+
+### 修复
+1) EventLoopThread::threadFunc 里在**子线程栈上**构造 EventLoop，主线程只拿指针；
+2) startLoop 用 mutex + condition_variable 等"loop_ 已发布"再返回，杜绝 main 拿到空/半初始化指针；
+3) assertInLoopThread 保留在 loop() 第一行与 update/removeChannel 入口，作为长期契约；
+4) 退出用 quit() 置原子标志 + poll 超时 1000ms，join 在置位之后，绝不 pthread_cancel。
+
+### 验证
+day11_loopthread_test 中 [sub] tid 与 [main] tid 不同、isInLoopThread=1；
+--wrong-thread 模式稳定 abort 且打印两个线程 id；
+strace 显示 clone3 与 epoll_create1 在同一线程；
+stopLoop 约 1000ms 返回，进程 exit=0。
+EOF
+
+---
+
+cat >> docs/debug-log.md <<'EOF'
+## Day 11: 关停池子时程序卡了 3 秒——串行 stop 的代价
+
+### 现象
+3 个 sub loop 的池子，Ctrl+C 之后进程要 3 秒才退干净；压测脚本里表现为
+"改完配置重启要等好几秒"，N 越大越明显。
+
+### 定位
+EventLoopThreadPool::stop() 最初写成：
+for (auto& t : threads_) t->stopLoop();   // quit + join 一次做完
+每个 stopLoop 都要等自己那个 loop 从 epoll_wait 超时返回，
+而 epoll_wait 超时是 1000ms，于是总时间 = N × 1s。
+
+### 修复
+拆成两遍：
+1) for (auto& t : threads_) t->quit();   // 同时按下所有停止键
+2) for (auto& t : threads_) t->join();   // 再统一等待
+实测 N=3 从 ~3000ms 降到 ~1000ms。
+
+### 验证
+day11_sub_loops_test 3 输出 [life] stop() of 3 loops took ~1000ms；
+time 总耗时 ~2.4s（含 1.2s 观察窗口）；TSan 无 data race。
+后续：Day 13 加 eventfd 唤醒后，quit 不再需要等超时，这笔延迟会彻底消失。
+EOF
