@@ -3,6 +3,9 @@
 #include <atomic>
 #include <memory>
 #include <thread>
+#include <functional>
+#include <mutex>
+#include <vector>
 
 namespace reactor{
 
@@ -11,6 +14,8 @@ class EpollPoller;
 
 class EventLoop{
 public:
+    using Functor = std::function<void()>;
+
     EventLoop();
     ~EventLoop();
 
@@ -25,11 +30,19 @@ public:
 
     int epfd() const;
 
+    void queueInLoop(Functor cb);
+
 private:
+    void doPendingFunctors();
+
     std::unique_ptr<EpollPoller> poller_;
     const std::thread::id threadId_;
     std::atomic<bool> quit_;
     bool looping_ = false;
+
+    std::mutex pendingMutex_;
+    std::vector<Functor> pendingFunctors_;
+
 };
 
 }// namespace reactor

@@ -73,6 +73,12 @@ void Acceptor::listen(){
     acceptChannel_->enableReading();
 }
 
+void Acceptor::stop(){
+    if(!listening_) return;
+    listening_ = false;
+    acceptChannel_->remove();
+}
+
 void Acceptor::handleRead(){
     for(;;){
         sockaddr_in peer{};

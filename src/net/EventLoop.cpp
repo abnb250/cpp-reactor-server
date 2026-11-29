@@ -28,9 +28,11 @@ void EventLoop::loop(){
         activeChannels.clear();
         poller_->poll(kPollTimeoutMs, activeChannels);
         for(auto& ac : activeChannels){
-                ac.channel->handleEvent(ac.revents);
+            ac.channel->handleEvent(ac.revents);
         }
+        doPendingFunctors();
     }
+    doPendingFunctors();
     looping_ = false;
 }
 
@@ -58,6 +60,25 @@ void EventLoop::assertInLoopThread() const {
 
 int EventLoop::epfd() const {
     return poller_->epfd();
+}
+
+void EventLoop::queueInLoop(Functor cb){
+    {
+        std::lock_guard<std::mutex> lock(pendingMutex_);
+        pendingFunctors_.push_back(cb);
+    }
+    //...
+}
+
+void EventLoop::doPendingFunctors(){
+    std::vector<Functor> functors;
+    {
+        std::lock_guard<std::mutex> lock(pendingMutex_);
+        functors.swap(pendingFunctors_);
+    }
+    for(auto& f : functors){
+        f();
+    }
 }
 
 }// namespace reactor

@@ -21,6 +21,7 @@ add_library(reactor_net
     src/net/TcpConnection.cpp
     src/net/EventLoopThread.cpp
     src/net/EventLoopThreadPool.cpp
+    src/net/TcpServer.cpp
 )
 
 add_executable(reactor_skeleton examples/reactor_skeleton.cpp)
@@ -60,3 +61,9 @@ target_link_libraries(day11_loopthread_test PRIVATE reactor_net)
 
 add_executable(day11_sub_loops_test examples/day11_sub_loops_test.cpp)
 target_link_libraries(day11_sub_loops_test PRIVATE reactor_net)
+
+add_executable(day12_queue_test examples/day12_queue_test.cpp)
+target_link_libraries(day12_queue_test PRIVATE reactor_net)
+
+add_executable(day12_echo_server examples/day12_echo_server.cpp)
+target_link_libraries(day12_echo_server PRIVATE reactor_net)

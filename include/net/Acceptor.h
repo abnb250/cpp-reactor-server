@@ -24,6 +24,8 @@ public:
 
     void listen();
 
+    void stop();
+
 private:
     void handleRead();
 

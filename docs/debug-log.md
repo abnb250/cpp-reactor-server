@@ -346,3 +346,98 @@ day11_sub_loops_test 3 输出 [life] stop() of 3 loops took ~1000ms；
 time 总耗时 ~2.4s（含 1.2s 观察窗口）；TSan 无 data race。
 后续：Day 13 加 eventfd 唤醒后，quit 不再需要等超时，这笔延迟会彻底消失。
 EOF
+
+---
+
+cat >> docs/debug-log.md <<'EOF'
+## Day 12: 主线程构造 TcpConnection，connectEstablished 第一行就 abort
+
+### 现象
+把 Day 8 的 EchoServer 接进 Day 11 的池子，在 Acceptor 回调里直接
+TcpConnection::create(ioLoop, connfd, peer) + connectEstablished()，
+进程立刻打印
+[FATAL] EventLoop(epfd=5) used from wrong thread
+        current : <main tid>
+        owner   : <sub tid>
+并 Aborted (core dumped)，exit=134。
+临时注释掉 assertInLoopThread 之后"能跑"，但几个连接之后开始随机段错误，
+栈顶在 EpollPoller::poll 的 channels_.find。
+
+### 定位
+TcpConnection 的 Channel 绑定的是目标 sub loop，而 enableReading() 会走
+Channel::update → EventLoop::updateChannel → EpollPoller::updateChannel，
+最终改的是 sub loop 的 channels_（std::unordered_map）。
+在主线程调用它，等于让两根线程同时读写同一张表；
+更隐蔽的是 epoll_ctl ADD 完成后，sub 线程可能立刻收到 EPOLLIN，
+而此时 messageCallback 还没注入完。
+
+### 修复
+1) 每个 EventLoop 增加 pendingFunctors_ + pendingMutex_，提供 queueInLoop()；
+2) loop() 每轮 poll + 分发之后调 doPendingFunctors()，把队列 swap 出来在锁外执行；
+3) Acceptor 回调里只做三件事：accept 到 fd、getNextLoop() 选 loop、queueInLoop 投递
+   "建连接"这个动作；所有 Channel 注册都在目标 loop 线程里完成；
+4) loop() 退出前再 drain 一次，保证 stop() 投递的"清空连接表"任务不会丢。
+
+### 验证
+day12_queue_test 3：任务 tid 与对应 loop 的 tid 相同、三个 epfd 互异、
+maxLatency≈1000ms（无 eventfd 唤醒）、exit=0；
+--direct 模式稳定 abort 且打印 current / owner 两个线程 id。
+EOF
+
+---
+
+cat >> docs/debug-log.md <<'EOF'
+## Day 12: 关停时进程 abort，栈顶在 ~Channel → removeChannel
+
+### 现象
+多线程 echo 跑几分钟后 Ctrl+C / 或让 base loop 主动 quit，进程在退出最后一步打印
+[FATAL] EventLoop(epfd=5) used from wrong thread
+然后 Aborted (core dumped)。Ctrl+C 强制杀进程时反而看不到（来不及析构）。
+
+### 定位
+TcpServer 的 connMaps_ 是成员，析构发生在 main 线程。如果连接没在
+它所属的 sub loop 里被清掉，最后一个 shared_ptr 就会在 main 线程释放，
+~TcpConnection → channel_.reset() → ~Channel → loop_->removeChannel()
+→ assertInLoopThread → abort。
+两种写法都会走到这里：
+  ① 直接在 stop() 里 connMaps_.clear()（在主线程清表）；
+  ② 清表任务投递晚于 quit，loop 已经退出，任务永远不执行。
+
+### 修复
+固定为三段：
+1) acceptor_.stop()      停接入（base 线程）
+2) 给每条 io loop 投递“清空自己的连接表”     ← 必须早于 quit
+3) pool_.stop()          先全 quit 再全 join
+并在 EventLoop::loop() 的 while 之后补一次 doPendingFunctors()，
+保证“退出前一定把队列清干净”。不变式：投递早于 quit + 退出前 drain
+   ⇒ 每个清表任务必在 owner 线程退出前执行。
+
+### 验证
+恢复正确顺序后，连接建立/关闭日志的 epfd 与 tid 完全一致；
+退出时无 FATAL，exit=0。把第 2 步改成在主线程 connMaps_.clear()，
+可稳定复现上面的 abort。
+EOF
+
+cat >> docs/debug-log.md <<'EOF'
+## Day 12: 新连接要等 1 秒才被回显
+
+### 现象
+nc 连上 8888 立刻发数据，服务端要 ~1 秒后才回显。
+strace -f -tt 显示 accept4 与目标 loop 的 EPOLL_CTL_ADD 时间戳差约 1.000s，
+且两者 pid 不同。
+
+### 定位
+连接注册被 queueInLoop 投递到 sub loop，但 queueInLoop 只入队，
+没有唤醒阻塞在 epoll_wait 的 owner 线程；owner 只能等 poll 超时
+（kPollTimeoutMs = 1000）返回后才 doPendingFunctors。
+
+### 修复（Day 13）
+在 EventLoop 里创建 eventfd 并注册进 epoll（EPOLLIN），
+queueInLoop 入队后往 eventfd 写 8 字节；owner 线程被唤醒后
+读掉计数并执行任务；poll 超时可同时改回 -1。
+另把“同线程直接执行、跨线程才入队”抽成 runInLoop。
+
+### 验证（待 Day 13 完成）
+同一 test：latency 从 ~1000ms 降到 0～1ms；
+strace 中 accept4 与 EPOLL_CTL_ADD 时间戳差 < 5ms。
+EOF

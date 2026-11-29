@@ -179,3 +179,35 @@ graph TD
 - 已知债：`quit()` 后最多 1s 才退出（`epoll_wait` 超时 1000ms）。Day 13 用 `eventfd` 唤醒，把超时改回 `-1`。
 - 已知债：还没有跨线程投递（`runInLoop/queueInLoop`）。Day 13 补，届时“池线程计算结果回投 owner loop”才成立。
 - 下一步（Day 12）：主线程 `Acceptor` 接受连接，`getNextLoop()` 选 loop，把 connfd 的注册动作放到目标 loop 上执行。
+
+
+## 12. 连接分配（Day 12）
+
+- 分工：**base loop（主线程）只 `accept4`**；选中的 sub loop 负责该连接的全部读写与关闭。
+- 分配：`EventLoopThreadPool::getNextLoop()` 轮询；`threadNum == 0` 时退回 base loop。
+- 归属：连接创建后**永不迁移**；每张连接表只归一个 loop 线程所有。
+- 投递：主线程用 `EventLoop::queueInLoop()` 把“建连接”送到目标 loop 的队列，
+  owner 线程在每次 `epoll_wait` + 分发之后执行（`doPendingFunctors`）。
+- 已知债：没有 `eventfd` 唤醒，新连接最坏延迟一个 poll 超时（1000ms）；Day 13 还。
+
+```mermaid
+graph TD
+    A["Acceptor<br/>base loop / 主线程<br/>只做 accept4"] -->|"connfd"| B["getNextLoop()<br/>round-robin"]
+    B --> Q["目标 loop 的<br/>queueInLoop 队列<br/>(mutex + vector)"]
+    Q -->|"poll 超时后 drain"| L0["sub-0 EventLoop<br/>connMaps_[0]"]
+    Q --> L1["sub-1 EventLoop<br/>connMaps_[1]"]
+    Q --> L2["sub-2 EventLoop<br/>connMaps_[2]"]
+    L0 -->|"create / EPOLL_CTL_ADD / close"| C0["属于自己的 TcpConnection 集合"]
+    L1 --> C1["属于自己的 TcpConnection 集合"]
+    L2 --> C2["属于自己的 TcpConnection 集合"]
+```
+
+| 规矩 | 原因 |
+| --- | --- |
+| 连接表跟着 loop 走，不跟着 TcpServer 走 | `erase` 释放最后一个 `shared_ptr`，析构必须在 owner 线程 |
+| 外层 `map<EventLoop*, ConnectionMap>` 启动后只读 | 子线程才能无锁 `find`，没有 rehash 风险 |
+| `create` + 注入回调 + `connectEstablished` 打包成一个任务 | 中间任何窗口都可能来事件（`EPOLLIN` 在 ADD 后立刻可能就绪） |
+| 关停：停 accept → 投清表 → quit + join | 投递晚于 quit 就等于没投；连接会死在主线程 |
+| `loop()` 退出前再 drain 一次 | 保证“投递早于 quit”的不变式成立 |
+
+- 下一步（Day 13）：`eventfd` 唤醒 + `runInLoop`，把新连接延迟从 ~1000ms 降到 ~0ms。
