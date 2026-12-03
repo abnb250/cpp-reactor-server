@@ -3,21 +3,48 @@
 #include "net/Channel.h"
 #include "net/EpollPoller.h"
 
+#include <sys/eventfd.h>
+#include <unistd.h>
+
+#include <cerrno>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <iostream>
+#include <utility>
 #include <vector>
 
 namespace reactor{
 
-static constexpr int kPollTimeoutMs = 1000;
+static constexpr int kPollTimeoutMs = -1;
 
-EventLoop::EventLoop() :
-    poller_(std::make_unique<EpollPoller>()),
-    threadId_(std::this_thread::get_id()), 
-    quit_(false) {}
+//
+EventLoop::EventLoop()
+    : poller_(std::make_unique<EpollPoller>()),
+      threadId_(std::this_thread::get_id()),
+      quit_(false),
+      wakeupFd_(::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)),
+      wakeupChannel_(nullptr){
 
-EventLoop::~EventLoop() = default;
+    if(wakeupFd_ < 0){
+        std::perror("eventfd");
+        std::abort();
+    }
+
+    wakeupChannel_ = std::make_unique<Channel>(this, wakeupFd_);
+    wakeupChannel_->setReadCallback([this]() {handleWakeup(); });
+    wakeupChannel_->enableReading();
+}
+
+//
+EventLoop::~EventLoop(){
+    assertInLoopThread();
+    wakeupChannel_->disableAll();
+    wakeupChannel_.reset();
+    ::close(wakeupFd_);
+    wakeupFd_ = -1;
+}
 
 void EventLoop::loop(){
     assertInLoopThread();
@@ -33,11 +60,14 @@ void EventLoop::loop(){
         doPendingFunctors();
     }
     doPendingFunctors();
-    looping_ = false;
 }
 
+//
 void EventLoop::quit(){
     quit_.store(true, std::memory_order_relaxed);
+    if(!isInLoopThread()){
+        wakeup();
+    }
 }
 
 void EventLoop::updateChannel(Channel* channel){
@@ -50,32 +80,58 @@ void EventLoop::removeChannel(Channel* channel){
     poller_->removeChannel(channel);
 }
 
-void EventLoop::assertInLoopThread() const {
+void EventLoop::assertInLoopThread() const{
     if(isInLoopThread()) return;
-    std::fprintf(stderr, "[FATAL] EventLoop(epfd=%d) used from wrong thread\n",epfd());
-    std::cerr << "current: " << std::this_thread::get_id() << '\n'
-              << "owner  : " << threadId_ << '\n';
+    std::fprintf(stderr, "[FATAL] EventLoop(epfd=%d) used from wrong thread\n", epfd());
+    std::cerr << "        current : " << std::this_thread::get_id()
+              << "\n        owner   : " << threadId_ << std::endl;
     std::abort();
 }
 
-int EventLoop::epfd() const {
+int EventLoop::epfd() const{
     return poller_->epfd();
 }
 
+//
 void EventLoop::queueInLoop(Functor cb){
     {
         std::lock_guard<std::mutex> lock(pendingMutex_);
-        pendingFunctors_.push_back(cb);
+        pendingFunctors_.push_back(std::move(cb));
     }
-    //...
+
+    if(!isInLoopThread()){
+        wakeup();
+    }
+}
+
+//
+void EventLoop::wakeup(){
+    uint64_t one = 1;
+    ssize_t n = ::write(wakeupFd_, &one, sizeof(one));
+    if(n != static_cast<ssize_t>(sizeof(one))){
+        std::fprintf(stderr, "[loop] wakup write failed: %s\n", std::strerror(errno));
+    }
+}
+
+//
+void EventLoop::handleWakeup(){
+    uint64_t one = 0;
+    ssize_t n = ::read(wakeupFd_, &one, sizeof(one));
+    if(n != static_cast<ssize_t>(sizeof(one))){
+        if(errno != EAGAIN && errno != EWOULDBLOCK){
+            std::fprintf(stderr, "[loop] wakeup read failed: %s\n", std::strerror(errno));
+        }
+    }
 }
 
 void EventLoop::doPendingFunctors(){
     std::vector<Functor> functors;
+
     {
         std::lock_guard<std::mutex> lock(pendingMutex_);
         functors.swap(pendingFunctors_);
     }
+
     for(auto& f : functors){
         f();
     }

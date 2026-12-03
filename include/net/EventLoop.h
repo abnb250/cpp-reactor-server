@@ -33,12 +33,17 @@ public:
     void queueInLoop(Functor cb);
 
 private:
+    void wakeup();
+    void handleWakeup();
     void doPendingFunctors();
 
     std::unique_ptr<EpollPoller> poller_;
     const std::thread::id threadId_;
     std::atomic<bool> quit_;
     bool looping_ = false;
+
+    int wakeupFd_;
+    std::unique_ptr<Channel>wakeupChannel_;
 
     std::mutex pendingMutex_;
     std::vector<Functor> pendingFunctors_;
