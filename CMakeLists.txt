@@ -6,8 +6,17 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wall -Wextra -g -O0 -fsanitize=address,undefined")
-set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -fsanitize=address,undefined")
+set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wall -Wextra -g")
+if(REACTOR_SAN STREQUAL "asan")
+    add_compile_options(-O0 -fsanitize=address,undefined -fno-omit-frame-pointer)
+    add_link_options(-fsanitize=address,undefined)
+elseif(REACTOR_SAN STREQUAL "tsan")
+    add_compile_options(-O1 -fsanitize=thread -fno-omit-frame-pointer)
+    add_link_options(-fsanitize=thread)
+elseif(REACTOR_SAN STREQUAL "none")
+    add_compile_options(-O2)
+endif()
+
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 include_directories(${CMAKE_SOURCE_DIR}/include)
 
@@ -67,3 +76,9 @@ target_link_libraries(day12_queue_test PRIVATE reactor_net)
 
 add_executable(day12_echo_server examples/day12_echo_server.cpp)
 target_link_libraries(day12_echo_server PRIVATE reactor_net)
+
+add_executable(day13_wakeup_test examples/day13_wakeup_test.cpp)
+target_link_libraries(day13_wakeup_test PRIVATE reactor_net)
+
+add_executable(day13_runinloop_test examples/day13_runinloop_test.cpp)
+target_link_libraries(day13_runinloop_test PRIVATE reactor_net)

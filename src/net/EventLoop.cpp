@@ -25,7 +25,8 @@ EventLoop::EventLoop()
       threadId_(std::this_thread::get_id()),
       quit_(false),
       wakeupFd_(::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)),
-      wakeupChannel_(nullptr){
+      wakeupChannel_(nullptr),
+      callingPendingFunctors_(false) {
 
     if(wakeupFd_ < 0){
         std::perror("eventfd");
@@ -33,7 +34,7 @@ EventLoop::EventLoop()
     }
 
     wakeupChannel_ = std::make_unique<Channel>(this, wakeupFd_);
-    wakeupChannel_->setReadCallback([this]() {handleWakeup(); });
+    wakeupChannel_->setReadCallback([this](){handleWakeup(); });
     wakeupChannel_->enableReading();
 }
 
@@ -96,11 +97,33 @@ int EventLoop::epfd() const{
 void EventLoop::queueInLoop(Functor cb){
     {
         std::lock_guard<std::mutex> lock(pendingMutex_);
-        pendingFunctors_.push_back(std::move(cb));
+        pendingFunctors_.push_back(cb);
     }
 
-    if(!isInLoopThread()){
+    if(!isInLoopThread()
+     || callingPendingFunctors_.load(std::memory_order_relaxed)
+    ){
         wakeup();
+    }
+}
+
+// void EventLoop::queueInLoop(Functor cb){
+//     if(!isInLoopThread() || callingPendingFunctors_.load(std::memory_order_relaxed)){
+//         wakeup();                   // ← 错：先踹门
+//     }
+//     {
+//         std::lock_guard<std::mutex> lock(pendingMutex_);
+//         pendingFunctors_.push_back(std::move(cb));   // ← 再入队
+//     }
+// }
+
+
+void EventLoop::runInLoop(Functor cb){
+    if(isInLoopThread()){
+        cb();
+    }
+    else{
+        queueInLoop(std::move(cb));
     }
 }
 
@@ -126,15 +149,15 @@ void EventLoop::handleWakeup(){
 
 void EventLoop::doPendingFunctors(){
     std::vector<Functor> functors;
-
+    callingPendingFunctors_.store(true, std::memory_order_relaxed);
     {
         std::lock_guard<std::mutex> lock(pendingMutex_);
         functors.swap(pendingFunctors_);
     }
-
     for(auto& f : functors){
         f();
     }
+    callingPendingFunctors_.store(false, std::memory_order_relaxed);
 }
 
 }// namespace reactor

@@ -71,24 +71,18 @@ void TcpServer::start(){
                 name_.c_str(), port_, pool_.threadCount(), acceptor_.listenfd());
 }
 
+//
 void TcpServer::onNewConnection(int connfd, const sockaddr_in& peer){
     EventLoop* ioLoop = pool_.getNextLoop();
 
-    std::printf("[accept] fd=%d, peer=%s -> epfd=%d tid=%lu\n",
+    std::printf("[accept] fd=%d peer=%s -> epfd=%d tid=%lu\n",
                 connfd, peerToString(peer).c_str(), ioLoop->epfd(), currentTid());
 
-    if(ioLoop->isInLoopThread()){
-        createConnectionInLoop(ioLoop, connfd, peer);
-        return;
-    }
-
-    ioLoop->queueInLoop(
+    ioLoop->runInLoop(
         [this, ioLoop, connfd, peer](){
             createConnectionInLoop(ioLoop, connfd, peer);
         }
     );
-    // createConnectionInLoop(ioLoop, connfd, peer);
-    // return;
 
 }
 
@@ -126,25 +120,21 @@ void TcpServer::createConnectionInLoop(EventLoop* ioLoop, int connfd, const sock
     if(connectionCallback_) connectionCallback_(conn);
 }
 
+//
 void TcpServer::stop(){
-    if(!started_ || stopped_) return;
+    if(!started_ || stopped_ ) return;
     stopped_ = true;
 
     acceptor_.stop();
 
     for(auto& kv : connMaps_){
         EventLoop* io = kv.first;
-        if(io->isInLoopThread()){
-            kv.second.clear();
-        }
-        else{
-            io->queueInLoop(
-                [this, io](){
-                    auto it = connMaps_.find(io);
-                    if(it != connMaps_.end()) it->second.clear();
-                }
-            );
-        }
+        io->runInLoop(
+            [this, io](){
+                auto it = connMaps_.find(io);
+                if(it != connMaps_.end()) it->second.clear();
+            }
+        );
     }
 
     pool_.stop();

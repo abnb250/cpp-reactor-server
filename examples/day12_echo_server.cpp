@@ -52,6 +52,10 @@ int main(int argc, char** argv){
 
     // ---- 块 D：启动 ----
     server.start();
+    // std::thread([&]{
+    //     std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    //     baseLoop.quit();          // 注意：这是从"非 owner 线程"调 quit → 会踹门
+    // }).detach();
     baseLoop.loop();
 
     server.stop();

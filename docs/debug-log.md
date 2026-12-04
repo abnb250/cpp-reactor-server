@@ -441,3 +441,67 @@ queueInLoop 入队后往 eventfd 写 8 字节；owner 线程被唤醒后
 同一 test：latency 从 ~1000ms 降到 0～1ms；
 strace 中 accept4 与 EPOLL_CTL_ADD 时间戳差 < 5ms。
 EOF
+
+---
+
+cat >> docs/debug-log.md <<'EOF'
+## Day 13: 加了 eventfd 之后 CPU 直接吃满一根核，epoll_wait 立刻返回
+
+### 现象
+装完 eventfd 门铃、把 poll 超时改成 -1 之后，服务端空闲时 top 里 io 线程
+CPU 100%；strace -c 显示 epoll_wait 每秒被调用几十万次，每次返回 1。
+日志没有任何异常，业务"看起来正常"，只是整机风扇转起来。
+
+### 定位
+strace -f -tt -e trace=epoll_wait 看到同一个 epfd 反复返回
+{events=EPOLLIN, data={fd=<wakeupFd>}}，但没有任何人 read 这个 fd。
+原因：handleWakeup 里漏了 read，或者 read 写在了不会执行的分支里。
+eventfd 是 LT：计数器非零 ⇒ EPOLLIN 恒就绪 ⇒ epoll_wait 立刻返回 ⇒
+doPendingFunctors 没活 ⇒ 再 poll ⇒ 又立刻返回，形成纯用户态忙等，
+表现和"while(true){}"完全一样。
+
+### 修复
+1) handleWakeup 里必须 read(wakeupFd_, &u64, 8)，读出即清零；
+2) 一次 read 足够（读出累计计数并清零），不要 while 循环读到 EAGAIN；
+3) 顺手确认：handleWakeup 只被 wakeupChannel_ 的读回调调用，
+   而 wakeupChannel_ 一定 enableReading 过 —— 否则门铃根本不会响（另一个极端）。
+
+### 验证
+修复后 day13_wakeup_test 的空闲窗口里 top CPU ≈ 0%；
+1 秒内 epoll_wait 只有进入时那一次 -1 阻塞，没有返回记录；
+strace 里 write(8B) 与 read(8B) 成对出现，且 read 之后不再有该 fd 的事件。
+EOF
+
+---
+
+cat >> docs/debug-log.md <<'EOF'
+## Day 13: 定时器回调里重新注册下一次，只有第一次触发
+
+### 现象
+（Day 15 预演，今天在小测试里就复现了）
+连接建立后注册了一个 100ms 定时任务，回调里重新注册下一次。
+日志里只有第一枪，之后再也没有触发；连接本身正常收发，进程不崩、不报错。
+把注册逻辑改成"任务里 runInLoop 再投一次"后，现象一模一样。
+
+### 定位
+在回调（也就是 owner 线程、doPendingFunctors 正在执行的那一批）里调用
+queueInLoop，此时 isInLoopThread() == true，旧版实现不做 wakeup。
+这一批执行完后 owner 回到 poll(-1)，没有人再踹门，新任务永久留在
+pendingFunctors_ 里。case4（跨线程 1000 任务）全部通过，是因为
+那批任务的生产者是主线程，走的是"跨线程 → 踹门"分支，
+所以问题只在"自己投自己"时出现，伪装性极强。
+
+### 修复
+1) 增加 std::atomic<bool> callingPendingFunctors_，doPendingFunctors
+   进入时置 true、退出时置 false（先置标志再 swap，顺序不能反）；
+2) queueInLoop 的踹门条件改为
+   if (!isInLoopThread() || callingPendingFunctors_) wakeup();
+3) 保持 swap-once 语义（不改成 while 一直 drain），避免 Day 15 的定时器
+   自注册导致 loop 永不回到 epoll_wait（那会造成整条线程"活着但不动"）。
+
+### 验证
+day13_runinloop_test：case3 nested-queued=1；
+临时去掉 || callingPendingFunctors_ 后 case3 稳定为 0（500ms 超时），
+而 case4 仍全绿 —— 这就是"只丢自己投的任务"的可复现实验；
+TSan 下无 data race。
+EOF

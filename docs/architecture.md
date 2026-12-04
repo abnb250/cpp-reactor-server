@@ -211,3 +211,41 @@ graph TD
 | `loop()` 退出前再 drain 一次 | 保证“投递早于 quit”的不变式成立 |
 
 - 下一步（Day 13）：`eventfd` 唤醒 + `runInLoop`，把新连接延迟从 ~1000ms 降到 ~0ms。
+
+---
+
+## 13. 跨线程唤醒（Day 13）
+
+- 门铃：每个 `EventLoop` 一个 `eventfd`，注册在**自己的** epoll 里。
+- 唤醒通道是**普通 Channel**：`wakeupChannel_` 走同一条 `epoll_wait → handleEvent` 分发路径，没有旁路。
+- 投递 API：`runInLoop`（同线程直调 / 跨线程入队 + 踹门）、`queueInLoop`（永远异步，必要时踹门）。
+- `epoll_wait` 超时改回 `-1`：空闲零唤醒、零空转，全靠 eventfd 踹门。
+- 不变式：任何让 loop「做事」或「退出」的跨线程动作，都必须 `wakeup()`。
+
+```mermaid
+sequenceDiagram
+    participant M as main / base loop
+    participant Q as sub loop 的任务队列
+    participant E as sub loop 的 epoll
+    participant S as sub 线程
+    M->>Q: queueInLoop(task) 入队（锁内 push）
+    M->>E: write(eventfd, 8B) 踹门
+    E-->>S: epoll_wait(-1) 立即返回 EPOLLIN
+    S->>S: handleEvent → handleWakeup → read(eventfd) 清零
+    S->>Q: swap 出全部任务（锁外执行）
+    S->>S: 逐个执行；callingPendingFunctors_ 期间新任务会再踹门
+```
+
+| 规矩 | 原因 |
+| --- | --- |
+| 入队 → 解锁 → 踹门，顺序不换 | 先踹门后入队会在"醒来时队列还空"的窗口丢任务 |
+| `handleWakeup` 必须 `read` 一次 | 不读 → LT 恒就绪 → `epoll_wait` 空转 100% CPU |
+| 一次 `read` 就够，不 while 循环 | eventfd 是"读出累计值并清零" |
+| 跨线程投递一律 `runInLoop`，不手写 `if` | 同一个判断写十几次，一定有一次写反 |
+| `doPendingFunctors` 一批就是一批（swap-once） | while drain 会被定时器自注册饿死 |
+| 投递之后再访问 loop 一律禁止 | `wakeupFd_` 关闭后 fd 号会被复用 |
+
+- 实测（3 个 io 线程）：投递延迟 **38µs**（Day 12：1000000µs）；accept→注册在 strace 下 1~3ms（ptrace 放大，原生与投递同量级）；关停 **0.8ms**（Day 11：1000ms）。
+- 下一步（Day 14）：业务线程池。池里算完必须 `runInLoop` 回投给连接所属的 loop，不得直接操作连接。
+
+---
