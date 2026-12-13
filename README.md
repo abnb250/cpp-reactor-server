@@ -247,3 +247,28 @@ MIT License
 - 每条连接 `fd → epfd → tid` 全程不变（归属固定，不迁移）
 - 已知债：新连接注册延迟 ≤1000ms，Day 13 用 eventfd 消除
 
+## 压测（Day 14）
+
+环境：WSL2 Ubuntu、8 核、`-O2`（`REACTOR_SAN=none`）、本机环回、客户端与服务端同机
+（**客户端可能先到顶，数字只代表这套组合**）。
+
+业务：echo + 5ms 模拟耗时（`sleep` 型，等待型业务）。
+
+| 组 | io | biz | 并发 | QPS | p50 | p99 | 判定 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| A | 2 | 0 | 8 | 356 | 16.97ms | 34.47ms | PASS |
+| B | 2 | 6 | 8 | 1090 | 5.85ms | 11.15ms | PASS |
+| C | 4 | 0 | 8 | 721 | 11.12ms | 11.60ms | PASS |
+| D | 4 | 6 | 8 | 1085 | 5.84ms | 11.11ms | PASS |
+
+复现：
+
+```bash
+cmake -S . -B build-none -DREACTOR_SAN=none && cmake --build build-none -j4
+./scripts/day14_qps_matrix.sh 8 300 64 5000
+```
+
+结论：业务耗时 5ms 时，吞吐上限 = `池线程数 / 5ms`；把业务留在 io 线程里，
+上限就变成 `io线程数 / 5ms`，且会拖慢同 loop 的所有连接。
+
+

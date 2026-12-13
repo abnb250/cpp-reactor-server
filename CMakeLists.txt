@@ -82,3 +82,9 @@ target_link_libraries(day13_wakeup_test PRIVATE reactor_net)
 
 add_executable(day13_runinloop_test examples/day13_runinloop_test.cpp)
 target_link_libraries(day13_runinloop_test PRIVATE reactor_net)
+
+add_executable(day14_echo_server examples/day14_echo_server.cpp)
+target_link_libraries(day14_echo_server PRIVATE reactor_net)
+
+add_executable(day14_bench examples/day14_bench.cpp)
+target_link_libraries(day14_bench PRIVATE reactor_net)

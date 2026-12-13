@@ -249,3 +249,51 @@ sequenceDiagram
 - 下一步（Day 14）：业务线程池。池里算完必须 `runInLoop` 回投给连接所属的 loop，不得直接操作连接。
 
 ---
+
+## 14. 业务线程池（Day 14）
+
+- 管道：**io 线程搬 → 池线程算 → `runInLoop` 回投 io 线程发**。
+- 分界线只有一行：`std::string req = buf->retrieveAllAsString();`
+  在 io 线程里拷贝，池线程从此看不到 `Buffer`。
+- 池任务的捕获列表只允许三样：`req`（值）、`conn`（`shared_ptr`）、`ioLoop`（裸指针）。
+- 业务回调是**纯函数**：`std::string(const std::string&)`，没有 `TcpConnection` / `Buffer` / `EventLoop`。
+- 开关：`setBusinessThreadCount(0)` = 业务留在 io 线程（对照组）；`>0` = 进池。
+- 已知限制：**同一连接的多请求（pipelining）不保证回包顺序**；Day 17 帧层解决。
+
+```mermaid
+sequenceDiagram
+    participant IO as io 线程（连接 owner）
+    participant B as Buffer（连接的成员）
+    participant P as 业务池 worker
+    participant Q as 本 loop 的任务队列
+    IO->>B: readFd：把内核数据读进 Buffer
+    IO->>B: retrieveAllAsString() 拷贝一份
+    Note over IO: 分界线：之后只剩值语义
+    IO->>P: enqueue([req, conn, ioLoop])
+    P->>P: compute(req) → resp（不碰连接）
+    P->>Q: ioLoop->runInLoop([conn, resp])
+    Q-->>IO: 踹门 → doPendingFunctors
+    IO->>B: conn->send(resp)（owner 线程才允许）
+```
+
+| 规矩 | 原因 |
+| --- | --- |
+| 池里不出现 `Buffer*` | `inputBuffer_` 会被 io 线程下一轮 `readFd` 改写；连接先关则 UAF |
+| 池里不出现 `TcpConnection` 的写操作 | `outputBuffer_` / `epoll_ctl` 是 owner 线程独占状态 |
+| 回投用 `runInLoop`，不用 `queueInLoop` | 语义是"我希望在这个 loop 上做"，同线程直调也成立 |
+| 回投后必须判 `connected()` | 算的几毫秒里对端可能已经关了 |
+| 池大小按业务类型定 | 等待型 `≫` 核数；计算型 `≈` 核数 |
+| 关停顺序：停接入 → 停池（排空）→ 清表 → quit+join | 池排空时回投的发送任务必须排在清表任务之前 |
+
+- 实测（8 连接 × 300 轮 × 64B，业务 5ms，`-O2` 构建，8 核 WSL2）：
+
+| 组 | io | biz | 并发 | QPS | p50 | p99 | 判定 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| A | 2 | 0 | 8 | 356 | 16.97ms | 34.47ms | PASS |
+| B | 2 | 6 | 8 | 1090 | 5.85ms | 11.15ms | PASS |
+| C | 4 | 0 | 8 | 721 | 11.12ms | 11.60ms | PASS |
+| D | 4 | 6 | 8 | 1085 | 5.84ms | 11.11ms | PASS |
+
+- 结论：业务留 io 线程时容量 = `ioThreads / W`；进池后容量 = `bizThreads / W`，
+  再加 io 线程无效（B ≈ D）—— 瓶颈在池，不在 io。
+- 下一步（Day 15）：`TimerQueue`（最小堆），为心跳与超时提供"到点执行"的能力。

@@ -1,6 +1,7 @@
 #include "net/TcpServer.h"
 
 #include "net/EventLoop.h"
+#include "base/ThreadPool.h"
 
 #include <arpa/inet.h>
 #include <pthread.h>
@@ -47,90 +48,217 @@ void TcpServer::setConnectionCallback(ConnectionCallback cb){
     connectionCallback_ = std::move(cb);
 }
 
+//
+void TcpServer::setComputeCallback(ComputeCallback cb){
+    computeCallback_ = std::move(cb);
+}
+
+//
+void TcpServer::setBusinessThreadCount(std::size_t n){
+    if(started_){
+        std::fprintf(stderr, "[server:%s] WARN: setBusinessThreadCount() must before start()",
+                    name_.c_str());
+    }
+    bizThreadNum_ = n;
+}
+
+//
 void TcpServer::start(){
     if(started_) return;
     started_ = true;
 
+    // 业务池
+    if(bizThreadNum_ >0){
+        bizPool_ = std::make_unique<ThreadPool>(bizThreadNum_, name_ + "-biz");
+        bizPool_->start();
+        std::printf("[server:%s] business pool started: threads=%zu\n",
+                    name_.c_str(), bizThreadNum_);
+        if(!computeCallback_){
+            std::fprintf(stderr,
+                "[server:%s] WARN: 开了池但没有 setComputeCallback()，"
+                "消息会走 messageCallback_，池会空转\n", name_.c_str());
+        }
+    }
+    else if(computeCallback_){
+        std::printf("[server:%s] business pool OFF: 业务在 io 线程里算（对照组）\n",
+                    name_.c_str());
+    }
+
+    // io池
     pool_.start(
         [this](EventLoop* io){
-            printf("[io] ready epfd=%d, tid=%lu\n", io->epfd(), currentTid());
+            std::printf("[io] ready epfd=%d, tid=%lu\n", io->epfd(), currentTid());
         }
     );
 
+    //为io建空表
     for(EventLoop* io : pool_.loops()){
         connMaps_.emplace(io, ConnectionMap());
     }
-
     if(connMaps_.empty()){
         connMaps_.emplace(baseLoop_, ConnectionMap());
     }
 
+    // 开始接入
     acceptor_.listen();
-
-    std::printf("[server:%s] listening on %d, io threads=%zu, listenfd=%d\n",
-                name_.c_str(), port_, pool_.threadCount(), acceptor_.listenfd());
+    std::printf("[server:%s] listening on %d io=%zu biz=%zu listnfd=%d\n",
+                name_.c_str(), port_, pool_.threadCount(), bizThreadNum_, acceptor_.listenfd());
 }
 
-//
+// change  base线程
 void TcpServer::onNewConnection(int connfd, const sockaddr_in& peer){
     EventLoop* ioLoop = pool_.getNextLoop();
 
     std::printf("[accept] fd=%d peer=%s -> epfd=%d tid=%lu\n",
                 connfd, peerToString(peer).c_str(), ioLoop->epfd(), currentTid());
-
+    
     ioLoop->runInLoop(
         [this, ioLoop, connfd, peer](){
             createConnectionInLoop(ioLoop, connfd, peer);
         }
     );
-
 }
 
+//  change  io线程
 void TcpServer::createConnectionInLoop(EventLoop* ioLoop, int connfd, const sockaddr_in& peer){
     ioLoop->assertInLoopThread();
 
     auto tableIt = connMaps_.find(ioLoop);
     if(tableIt == connMaps_.end()){
         std::fprintf(stderr, "[server:%s] no conn table for epfd=%d, drop fd=%d\n",
-                     name_.c_str(), ioLoop->epfd(), connfd);
+                    name_.c_str(), ioLoop->epfd(), connfd);
         ::close(connfd);
         return;
     }
 
+    // 造对象+入表
     ConnectionMap& conns = tableIt->second;
     TcpConnectionPtr conn = TcpConnection::create(ioLoop, connfd, peer);
     conns[connfd] = conn;
 
-    conn->setMessageCallback(messageCallback_);
+    // 挂"管道入口"
+    conn->setMessageCallback(
+        [this, ioLoop](const TcpConnectionPtr& c, Buffer* buf){
+            onMessage(ioLoop, c, buf);
+        }
+    );
+
+    // 关闭回调
     conn->setCloseCallback(
         [this, ioLoop](const TcpConnectionPtr& c){
             auto it = connMaps_.find(ioLoop);
             if(it != connMaps_.end()){
                 it->second.erase(c->fd());
             }
-            std::printf("[conn] closed fd=%d epfd=%d tid=%lu\n",
-                    c->fd(), ioLoop->epfd(), currentTid());
+            activeConns_.fetch_sub(1, std::memory_order_relaxed);
+            std::printf("[conn] closed df=%d epfd=%d tid=%lu\n",
+                        c->fd(), ioLoop->epfd(), currentTid());
             if(connectionCallback_) connectionCallback_(c);
         }
     );
 
+    // 注册读事件
     conn->connectEstablished();
+
+    // 计数
+    const int now = activeConns_.fetch_add(1, std::memory_order_relaxed) + 1;
+    int prevPeak = peakConns_.load(std::memory_order_relaxed);
+    while(now > prevPeak && 
+        !peakConns_.compare_exchange_weak(prevPeak, now, std::memory_order_relaxed)){}
+
     std::printf("[conn] created fd=%d epfd=%d tid=%lu peer=%s\n",
                 connfd, ioLoop->epfd(), currentTid(), conn->peerAddrString().c_str());
+
     if(connectionCallback_) connectionCallback_(conn);
 }
 
-//
+//  add  io线程  搬与算的分界线
+void TcpServer::onMessage(EventLoop* ioLoop, const TcpConnectionPtr& conn, Buffer* buf){
+    // 没配业务计算
+    if(!computeCallback_){
+        if(messageCallback_) messageCallback_(conn, buf);
+        return;
+    }
+
+    // 搬 —— 把字节从buffer里面搬出来
+    // 不能把buf或buf->peak()传给池，inputbuffer_是连接的成员，下一轮handleRead会覆盖它
+    // 池线程去读它 = 读一个正在被io线程改的内存 = 数据错乱/ASan UAF
+    // 代价是用一次拷贝，换取池里不知道buffer存在
+    std::string req = buf->retrieveAllAsString();
+    if(req.empty()) return;
+
+    msgReceived_.fetch_add(1, std::memory_order_relaxed);
+
+    // 对照组，没开池，就地算
+    if(!bizPool_){
+        std::string resp = computeCallback_(req);
+        if(conn->connected()) conn->send(resp);
+        msgSent_.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+
+    // 算 —— 打包成池任务（捕获三样，回投runInLoop
+    // 捕获三样东西，一个都不许多：
+    // req —— 值拷贝，输入。
+    // conn —— shared_ptr 值拷贝：保证任务执行期间连接对象还活着，且能判connected（）
+    // ioLoop —— 裸指针，回投用。EventLoopThreadPool 保证stop（）前都活着
+
+    // 池任务里不持有强引用，只留一个观察者
+    std::weak_ptr<TcpConnection> weakConn = conn;
+
+    const bool accept = bizPool_->enqueue(
+        [this, weakConn, ioLoop, req = std::move(req)]() mutable{
+            std::string resp = computeCallback_(req);
+
+            ioLoop->runInLoop(
+                [this, weakConn, resp = std::move(resp)](){
+                    if(auto c = weakConn.lock()){      // 连接还活着才发
+                        if(c->connected()) c->send(resp);
+                        msgSent_.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+            );
+        }
+    );
+
+    if(!accept){
+        msgRejected_.fetch_add(1, std::memory_order_relaxed);
+        std::fprintf(stderr,"[server:%s] biz pool rejeceted (shutting down), drop fd=%d\n",
+                    name_.c_str(), conn->fd());
+        conn->shutdown();
+        return;
+    }
+
+    // 采样队列水位
+    if((msgReceived_.load(std::memory_order_relaxed) & 0xFFu) == 0){
+        const std::size_t depth = bizPool_->pendingTasks();
+        std::size_t prev = peakPending_.load(std::memory_order_relaxed);
+        while(depth > prev &&
+            !peakPending_.compare_exchange_weak(prev, depth, std::memory_order_relaxed)){}
+    } 
+}
+
+// change  关闭
 void TcpServer::stop(){
-    if(!started_ || stopped_ ) return;
+    if(!started_ || stopped_) return;
     stopped_ = true;
 
     acceptor_.stop();
 
+    if(bizPool_){
+        bizPool_->stop();
+        std::printf("[server:%s] biz stats: received=%llu sent=%llu rejected=%llu peakPending=%zu\n",
+                    name_.c_str(),
+                    static_cast<unsigned long long>(msgReceived()),
+                    static_cast<unsigned long long>(msgSent()),
+                    static_cast<unsigned long long>(msgRejected()),
+                    peakPending());
+    }
+
     for(auto& kv : connMaps_){
         EventLoop* io = kv.first;
         io->runInLoop(
-            [this, io](){
+            [this, io]{
                 auto it = connMaps_.find(io);
                 if(it != connMaps_.end()) it->second.clear();
             }
@@ -139,7 +267,8 @@ void TcpServer::stop(){
 
     pool_.stop();
 
-    std::printf("[server:%s] stopped\n", name_.c_str());
+    std::printf("[server:%s] conns peak=%d, stopped\n",
+                name_.c_str(), peakConns_.load(std::memory_order_relaxed));
 }
 
 }// namespace reactor

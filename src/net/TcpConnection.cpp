@@ -30,6 +30,8 @@ TcpConnection::TcpConnection(EventLoop* loop, int sockfd, const sockaddr_in& pee
 }
 
 TcpConnection::~TcpConnection(){
+    std::fprintf(stderr, "[dtor-begin] fd=%d tid=%lu\n",
+                 fd_, static_cast<unsigned long>(::pthread_self()));
     channel_.reset();
     if(!fdClosed_){
         fprintf(stderr, "[BUG] ~TcpConnection fd=%d destoryed without handleClose\n", fd_);

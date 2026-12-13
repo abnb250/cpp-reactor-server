@@ -6,6 +6,7 @@
 
 #include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <map>
 #include <memory>
@@ -39,10 +40,22 @@ public:
 
     void setMessageCallback(MessageCallback cb);
     void setConnectionCallback(ConnectionCallback cb);
+    void setComputeCallback(ComputeCallback cb);  //
+
+    void setBusinessThreadCount(std::size_t n);  //
 
     int listedfd() const {return acceptor_.listenfd(); }
     std::size_t threadNum() const {return pool_.threadCount(); }
+    std::size_t businessThreadNum() const {return bizThreadNum_; } //
     const std::string& name() const  {return name_; }
+
+    // add 只读计数
+     std::uint64_t msgReceived() const { return msgReceived_.load(std::memory_order_relaxed); }
+    std::uint64_t msgSent()     const { return msgSent_.load(std::memory_order_relaxed); }
+    std::uint64_t msgRejected() const { return msgRejected_.load(std::memory_order_relaxed); }
+    std::size_t   peakPending() const { return peakPending_.load(std::memory_order_relaxed); }
+    int activeConnections() const { return activeConns_.load(std::memory_order_relaxed); }
+    int peakConnections() const { return peakConns_.load(std::memory_order_relaxed); }
 
 private:
     void onNewConnection(int connfd, const sockaddr_in& peer);
@@ -71,7 +84,7 @@ private:
     std::atomic<std::uint64_t> msgRejected_{0};
     std::atomic<std::size_t>   peakPending_{0};
     std::atomic<int>           activeConns_{0};
-    std::atomic<int>           peakConns_P{0}; 
+    std::atomic<int>           peakConns_{0}; 
 
     bool started_ = false;
     bool stopped_ = false;

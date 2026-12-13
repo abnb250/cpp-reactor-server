@@ -97,7 +97,7 @@ int EventLoop::epfd() const{
 void EventLoop::queueInLoop(Functor cb){
     {
         std::lock_guard<std::mutex> lock(pendingMutex_);
-        pendingFunctors_.push_back(cb);
+        pendingFunctors_.push_back(std::move(cb));
     }
 
     if(!isInLoopThread()

@@ -505,3 +505,219 @@ day13_runinloop_test：case3 nested-queued=1；
 而 case4 仍全绿 —— 这就是"只丢自己投的任务"的可复现实验；
 TSan 下无 data race。
 EOF
+
+---
+
+## Day 14: 开启业务池后，客户端断开瞬间 abort，栈在 ~Channel → removeChannel
+
+### 现象
+biz=3 时单次 nc 回显正常，客户端 1 秒后退出发送 -> 
+[FATAL] EventLoop(epfd=6) used from wrong thread
+current=业务池 tid, owner=io tid，Aborted。
+
+### 定位
+池任务的闭包同时被外层、内层各捕获一份 conn。内层任务在 io 线程执行完先释放；
+外层随即退出，成为最后一份引用 → ~TcpConnection 在池线程执行 →
+~Channel → removeChannel → assertInLoopThread → abort。
+与 Day 12 的"析构错线程"同源，只是这次错在"池任务比连接活得久"。
+
+### 修复
+把 conn move 进回投闭包（或回投后立即 conn.reset()），保证最后一份引用
+随任务回到 io 线程销毁。
+
+### 验证
+同一命令复跑 10 次无 FATAL；gdb bt 确认析构发生在 io 线程。
+
+---
+
+## Day 14: 开启业务池后 nc 收不到回显，服务端日志却一切正常
+
+### 现象
+printf 'hello\n' | nc -q 1 9300 无任何输出；服务端 [compute] 正常，
+[conn] closed 出现在 [compute] 之后、回投发送之前。
+
+### 定位
+nc 在 stdin EOF 后立刻 shutdown(SHUT_WR)，服务端 readFd 返回 0，
+handleRead 把它当成"连接结束"直接 handleClose → close(fd)；
+业务池 5ms 后算完，回投时 connected()==false，send 被跳过。
+
+### 修复（测试侧）
+用不会半关闭的客户端（day14_bench / { printf; sleep 2; } | nc）验证。
+服务端侧的正确语义是"FIN 只是对端写端关闭，响应发完再 close"，
+留到 Day 16 半关闭/心跳处理。
+
+### 验证
+{ printf 'hello\n'; sleep 2; } | nc 127.0.0.1 9300 → 正常回显。
+
+---
+
+cat >> docs/debug-log.md <<'EOF'
+## Day 14: 开启业务线程池后，并发压测偶发 mismatch，ASan 报 heap-use-after-free
+
+### 现象
+6 连接 × 50 轮流水线压测，biz=6 时偶发 mismatch（每次 1~5 条），
+服务端不崩、日志无异常；把 biz 设回 0（业务留在 io 线程）就 100% 通过。
+换成 ASan 构建后，退出时偶发：
+
+  AddressSanitizer: heap-use-after-free
+  #0 reactor::Buffer::readableBytes() const
+  #1 reactor::Buffer::retrieveAllAsString()
+  #2 reactor::TcpServer::onMessage(...) lambda
+
+### 定位
+第一版把 Buffer* 直接捕获进池任务，在池线程里调 retrieveAllAsString()。
+Buffer 是 TcpConnection 的成员（inputBuffer_）：
+  ① io 线程下一轮 handleRead → readFd 会同时改同一块内存（readerIndex_/
+     writerIndex_ 也在变），池线程读到"半新半旧"的字节 → mismatch；
+  ② 对端先关时，连接析构、inputBuffer_ 释放，池任务才醒 → UAF。
+TSan 下同一现象表现为 data race，栈一边是 Buffer::readFd，一边是池线程的
+std::string 构造。
+
+### 修复
+把"搬"和"算"分界线钉死在 io 线程里：
+  std::string req = buf->retrieveAllAsString();   // io 线程，拷贝一份
+  然后把 req（值语义）move 进池任务；池里不再出现 Buffer*/TcpConnection*。
+回投用 ioLoop->runInLoop(...)，并在发送前判 conn->connected()。
+
+### 验证
+同一压测（6×50、1400B、biz=6）mismatch=0，ASan 干净；
+把"拷贝"那一行改回传 Buffer*，mismatch 与 UAF 都能复现。
+EOF
+
+---
+## Day 14: 开启业务线程池后，短连接风暴必崩，栈在 ~Channel → removeChannel
+
+### 现象
+
+`biz=6`、400 条 `nc -q 0` 短连接、100 并发冲击时，服务端必崩：
+
+  [1]+ Aborted (core dumped)
+
+日志末尾：
+
+  [conn] closed fd=11 epfd=8 tid=140737140987584
+  [biz ] fd=11 offline peer=127.0.0.1:59890
+  [compute] first call on tid=140737232414400
+  [FATAL] EventLoop(epfd=8) used from wrong thread
+          current : 140737232414400     ← 业务池线程
+          owner   : 140737140987584     ← 该连接的 io 线程
+
+同一配置下单条连接回显正常，只有并发/短连接才复现。
+
+### 定位
+
+第一步，三分对照锁定范围（都用 ASan 构建，跑同一轮风暴）：
+
+  biz=0（业务留 io 线程）  → FATAL=0
+  biz=6, 业务 0ms          → FATAL=1
+  biz=6, 业务 5ms          → FATAL=1
+
+有池任务就崩、没有就不崩 → 问题在“池任务持有连接”这条路径。
+
+第二步，gdb 拿栈：
+
+  #5 EventLoop::assertInLoopThread
+  #6 EventLoop::removeChannel
+  #7 Channel::remove
+  #8 Channel::~Channel
+  #11 unique_ptr<Channel>::reset
+
+再往下一帧就是 TcpConnection::~TcpConnection。同时注意到：崩掉的那条连接
+始终没有打印 [day8] ~TcpConnection（这行打在析构末尾），说明析构在前面的
+channel_.reset() 里就中止了。
+
+结论：连接的析构发生在业务池线程，而不是它的 owner（io 线程）。
+~TcpConnection → channel_.reset() → ~Channel → loop_->removeChannel()
+→ assertInLoopThread() → abort。
+
+### 根因
+
+连接对象的最后一个 shared_ptr 被业务池任务持有并释放。
+
+初始写法是池任务按值捕获 conn：
+
+  bizPool_->enqueue([this, conn, ioLoop, req = std::move(req)]() mutable { ... });
+
+连接被关闭时，连接表里那份被 erase，池任务那份就成了最后一份引用。
+即使把 conn move 进回投闭包：
+
+  ioLoop->runInLoop([this, conn = std::move(conn), resp = std::move(resp)](){ ... });
+
+仍然会崩：std::function 的构造、任务队列的搬运、实现内部的拷贝，任何一个
+环节都可能在池线程短暂持有一份引用，而它恰好成为最后一份。也就是说，
+“最后一份引用一定回到 io 线程”这件事，靠 move 是保证不了的。
+
+### 修复
+
+池任务不再持有强引用，只保留 weak_ptr；保活只由连接表负责：
+
+  std::weak_ptr<TcpConnection> weakConn = conn;
+  bizPool_->enqueue([this, ioLoop, weakConn, req = std::move(req)]() mutable {
+      std::string resp = computeCallback_(req);
+      ioLoop->runInLoop([this, weakConn, resp = std::move(resp)](){
+          if(auto c = weakConn.lock()){          // 连接还活着才发
+              if(c->connected()) c->send(resp);
+              msgSent_.fetch_add(1, std::memory_order_relaxed);
+          }
+          // lock 失败 = 连接已关，丢弃响应（正确行为）
+      });
+  });
+
+顺带把 queueInLoop 的 push_back(cb) 改成 push_back(std::move(cb))，
+减少一次闭包拷贝（次要，不是根因）。
+
+### 验证
+
+  storm() { seq 1 400 | xargs -P 100 -I{} sh -c 'printf "x\n" | timeout 3 nc -q 0 127.0.0.1 9300 >/dev/null 2>&1'; }
+  for i in 1 2 3; do
+    ./build/bin/day14_echo_server 9300 2 6 0 >/tmp/v$i.log 2>&1 & p=$!
+    sleep 0.5; storm; sleep 1; kill $p 2>/dev/null; wait $p 2>/dev/null
+    printf 'run %d: FATAL=%s dtor=%s\n' "$i" \
+       "$(grep -c FATAL /tmp/v$i.log)" "$(grep -c '~TcpConnection' /tmp/v$i.log)"
+  done
+
+结果：
+
+  run 1: FATAL=0 dtor=400
+  run 2: FATAL=0 dtor=400
+  run 3: FATAL=0 dtor=400
+
+400 条连接、400 次析构、零 abort，且 ASan 无 ERROR 输出 → 说明析构都发生在
+owner 线程，也没有内存错误。
+
+### 复盘（规矩）
+
+1. 池任务里不出现连接对象的强引用；要观察就用 weak_ptr。
+2. “连接只属于一个 loop”这条契约，靠“唯一 owner 是连接表”来结构性地保证，
+   而不是靠“我 move 了”。
+3. 析构也是改独占状态（~Channel 会 epoll_ctl），所以“最后一口气”必须咽在
+   owner 线程。
+4. 短连接风暴是这类 bug 的最佳放大器：单条连接几乎永远看不出来。
+
+---
+
+## Day 14: 压测 QPS 上不去，加连接数只涨 p99 不涨吞吐
+
+### 现象
+8 连接时 QPS=1148；加到 32 连接，QPS 还是 1149，p50 从 6.8ms 涨到 27.3ms，
+p99 涨到 38ms。top 里 io 线程很闲、池线程也不忙（睡眠型业务），CPU 都不是瓶颈。
+
+### 定位
+用容量公式对比：
+  池容量 = bizThreads / 单任务耗时 = 6 / 0.005 = 1200 QPS
+  实测 1148 ≈ 容量 → 池是瓶颈。
+旁证：grep 'biz stats' 服务端停止日志，rejected=0、peakPending 不大，
+说明不是"队列爆炸"，而是稳态吞吐被 6 个并发的容量卡住；
+Little's law 也对得上：QPS x p50 = 1148 x 0.0068 ≈ 7.8 ≈ 8 条连接。
+
+### 修复 / 结论
+这不是 bug，是配置与业务耗时共同决定的上限：
+1) 等待型业务（sleep/RPC/IO）按"目标并发"配池，本例 24 线程 → QPS 4507；
+2) 计算型业务按核数配，超过核数只会互相打断；
+3) io 线程数对吞吐无效（io=2 与 io=4 的 QPS 分别是 1148 / 1152）——
+   验证了"瓶颈在池不在 io"。
+4) 过载时池队列无界，延迟会无限增长，属于下一步要加的背压（Day 18）。
+
+### 验证
+biz 6 → 12 → 24：QPS 1149 → 2302 → 4507，近似线性；
+conns 32 固定、biz 固定时，加 io 线程 QPS 不变。
