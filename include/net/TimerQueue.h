@@ -88,17 +88,16 @@ private:
     TimerPtr popTimer();
     void cleanCancelledTop();
 
-    void handleRead();
-    void runExpired();
-    void rearmTimerfd();
-    void disarmTimerfd();
+    void handleRead();        // timerfd 可读：读掉计数 → 触发到期项
+    void runExpired();        // 弹出所有 when <= now 的项并执行回调
+    void rearmTimerFd();      // 把 timerfd 重新对准堆顶（或 disarm）
+    void disarmTimerFd();
 
     EventLoop* loop_;
     int timerfd_ = -1;
     std::unique_ptr<Channel> timerfdChannel_;
-
-    Heap heap_;
-    std::unordered_map<TimerId, TimePoint> timers_;
+    Heap heap_;                                   // 最小堆：所有尚未处理的 Timer
+    std::unordered_map<TimerId, TimerPtr> timers_; // id -> 有效 Timer；取消时摘掉
     TimerId nextId_ = 1;
 };
 
