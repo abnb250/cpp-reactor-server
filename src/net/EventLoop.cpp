@@ -7,6 +7,7 @@
 #include <unistd.h>
 
 #include <cerrno>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -36,11 +37,21 @@ EventLoop::EventLoop()
     wakeupChannel_ = std::make_unique<Channel>(this, wakeupFd_);
     wakeupChannel_->setReadCallback([this](){handleWakeup(); });
     wakeupChannel_->enableReading();
+
+    // day15新增，定时器队列
+    // 放在门铃之后、EventLoop 构造返回之前：此时 poller_ 已就绪，
+    // TimerQueue 构造里的 Channel::enableReading 才能正确 ADD 到 epoll。
+    timerQueue_ = std::make_unique<TimerQueue>(this);
 }
 
 //
 EventLoop::~EventLoop(){
     assertInLoopThread();
+
+    // day15新增
+    // 先摘定时器 Channel（内部 disableAll → ~Channel → close(timerfd)），再摘门铃。
+    timerQueue_.reset();
+
     wakeupChannel_->disableAll();
     wakeupChannel_.reset();
     ::close(wakeupFd_);
@@ -125,6 +136,41 @@ void EventLoop::runInLoop(Functor cb){
     else{
         queueInLoop(std::move(cb));
     }
+}
+
+// day15新增 块 I：定时器接口
+// 【P0-3】所有入口第一句都是 assertInLoopThread()：
+//   从别的线程直接调 runAfter 会当场 abort，而不是悄悄埋一个数据竞争。
+EventLoop::TimerId EventLoop::runAt(TimerTimePoint when, TimerCallback cb){
+    assertInLoopThread();
+    return timerQueue_->addTimer(std::move(cb), when, 0.0);
+}
+
+EventLoop::TimerId EventLoop::runAfter(double delaySeconds, TimerCallback cb){
+    assertInLoopThread();
+    if(delaySeconds < 0.0) delaySeconds = 0.0;
+    const auto delay = 
+        std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+            std::chrono::duration<double>(delaySeconds));
+    return timerQueue_->addTimer(std::move(cb), TimerQueue::now() + delay, 0.0);
+}
+
+EventLoop::TimerId EventLoop::runEvery(double intervalSeconds, TimerCallback cb){
+    assertInLoopThread();
+    if(!(intervalSeconds > 0.0)){
+        std::fprintf(stderr, "[loop] runEvery interval must be >0 \n");
+        return TimerQueue::kInvalidTimerId;
+    }
+    if(intervalSeconds < 0.001) intervalSeconds = 0.001;
+    const auto interval = 
+        std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+            std::chrono::duration<double>(intervalSeconds));
+    return timerQueue_->addTimer(std::move(cb), TimerQueue::now() + interval, intervalSeconds);
+}
+
+bool EventLoop::cancelTimer(TimerId timerId){
+    assertInLoopThread();
+    return timerQueue_->cancel(timerId);
 }
 
 //

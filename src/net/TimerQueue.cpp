@@ -144,12 +144,12 @@ void TimerQueue::runExpired(){
             // 【P0-5】周期项：先把下一次入堆，再执行回调。
             //   这样回调里 cancelTimer(id) 能取消掉"下一次"；
             //   反过来（先回调再入堆）会把已经取消的项重新放回去。
-            const auto interval =
+            const auto interval = 
                 std::chrono::duration_cast<std::chrono::steady_clock::duration>(
                     std::chrono::duration<double>(timer->intervalSeconds));
             timer->when += interval;
             if(timer->when <= now){
-                timer->when = now + interval;   // 落后太多就跳过已错过的周期，不补发
+                timer->when = now + interval;
             }
             pushTimer(timer);
         }else{
