@@ -721,3 +721,53 @@ Little's law 也对得上：QPS x p50 = 1148 x 0.0068 ≈ 7.8 ≈ 8 条连接。
 ### 验证
 biz 6 → 12 → 24：QPS 1149 → 2302 → 4507，近似线性；
 conns 32 固定、biz 固定时，加 io 线程 QPS 不变。
+
+---
+
+## Day 15: timerfd 到期后既不 read 也不 rearm，epoll_wait 立刻返回，CPU 100%
+
+### 现象
+正常实现下 day15_timer_test 的 7 条判据全部 PASS，CPU 接近 0。
+把 TimerQueue::handleRead() 临时改成不 read、直接 return（或同时去掉
+runExpired() 末尾的 rearmTimerFd()）后，测试不再打印 [RESULT]，
+进程主线程在 top 中为 R、%CPU 接近 100；
+strace -c -p <pid> 显示 epoll_wait 调用数暴涨，且没有 read(timerfd) = 8。
+恢复代码后 CPU 回到 0，7 条判据恢复 PASS。
+
+### 定位
+timerfd 是 LT：到期后 ticks 没被清零，fd 就一直可读。
+关键区别：timerfd 的 ticks 有两条清零路径：
+  1) read(timerfd) 读走到期计数；
+  2) timerfd_settime() 重新武装/解除武装时也会重置 ticks。
+因此只删 read、保留 rearmTimerFd() 时不会空转——rearm 里的 settime 已经清了 tick；
+必须让 read 和 rearm 都不发生，tick 才会一直保留，epoll_wait 每次都立刻返回 → 空转。
+不能照搬 eventfd 的结论：eventfd 只有 read 能清计数。
+
+### 修复
+handleRead() 必须 read 8 字节（EINTR 时重试），再 runExpired()；
+runExpired() 结束后 rearmTimerFd() 指向新的堆顶（或 disarm）。
+两条清零路径都保留，不要依赖其中一条。
+
+### 验证
+恢复后同一 5 秒窗口 top 的 %CPU 回到 0 附近；
+strace 中每次到期对应一次 read(timerfd) = 8；
+day15_timer_test 仍然 7 条 PASS。
+
+## Day 15: 周期定时器在回调里 cancel 自己后，仍然继续触发
+
+### 现象
+runEvery(30ms) 在回调里第 3 次 cancelTimer(periodicId)，日志出现第 4、5 次 tick。
+
+### 定位
+runExpired() 里先执行回调、再判断 interval 重新入堆；回调中的 cancel 已经把
+timer 从 map 摘除并标记 cancelled，但回调返回后代码又 push 回去，
+下一次触发时未检查 cancelled。
+
+### 修复
+周期项在回调前先计算下一次 when 并 pushTimer；回调后不再重新入堆。
+runExpired 弹出后仍检查 `cancelled` 与 map 中是否存在。
+
+### 验证
+day15_timer_test：periodic tick 恰好 3 次；grep -c 'UNEXPECTED' 为 0。
+
+---

@@ -84,6 +84,12 @@ int main(int argc, char** argv){
     const bool cancelOk = baseLoop.cancelTimer(cancelId);
     const bool cancelAgain = baseLoop.cancelTimer(cancelId);
 
+    // ---- 临时：取消一个 1s 后触发的定时器 ----
+    // auto longId = baseLoop.runAfter(1.0, [](){
+    //     std::printf("[cancel] UNEXPECTED: 1s timer fired!\n");
+    // });
+    // baseLoop.cancelTimer(longId);
+
     // ---- 块 B3：同一绝对时刻，按注册顺序触发（A 先于 B）----
     std::vector<std::string> tieOrder;
     const auto tieWhen = reactor::TimerQueue::now() + std::chrono::milliseconds(70);
@@ -146,6 +152,12 @@ int main(int argc, char** argv){
                 std::printf("[sub%zu] fire epfd=%d tid=%lu\n", i, io->epfd(), tid());
             });
         });
+
+        // io->runAfter(0.050, [io, i, &subFired, &subOwnerTid, &subCbTid](){
+        //         subFired[i].fetch_add(1);
+        //         subCbTid[i].store(tid());
+        //         std::printf("[sub%zu] fire epfd=%d tid=%lu\n", i, io->epfd(), tid());
+        // });   // 故意违规
     }
 
     // ---- 块 D：汇总 ----

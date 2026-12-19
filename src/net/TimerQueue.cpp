@@ -123,6 +123,8 @@ void TimerQueue::handleRead(){
     // 【BAD-1 的雷】这个 read 不能省：timerfd 是 LT，未读会一直 EPOLLIN。
     // 读出来的 expirations 是"到期次数"，我们不需要它：堆里 when <= now 的项才作数。
     runExpired();
+
+    return;
 }
 
 void TimerQueue::runExpired(){

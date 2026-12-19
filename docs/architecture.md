@@ -297,3 +297,44 @@ sequenceDiagram
 - 结论：业务留 io 线程时容量 = `ioThreads / W`；进池后容量 = `bizThreads / W`，
   再加 io 线程无效（B ≈ D）—— 瓶颈在池，不在 io。
 - 下一步（Day 15）：`TimerQueue`（最小堆），为心跳与超时提供"到点执行"的能力。
+
+---
+
+## 15. 定时器（Day 15）
+
+- 每 `EventLoop` 一个 `TimerQueue`：一个 `timerfd` + 一个最小堆（`when` 升序，同刻按 `id`）。
+- `timerfd` 是普通 `Channel`，注册在该 loop 的 epoll 上；到点走 `epoll_wait → handleEvent → handleRead`。
+- 没有 `sleep`、没有定时器线程、没有轮询超时；堆顶变化就 `timerfd_settime`。
+- `addTimer / cancel` 只允许 owner 线程；跨线程先 `runInLoop`。
+- `cancel` 是 `TimerId` + 惰性删除：标记 `cancelled`、从 map 摘除、堆顶清理；已取消不触发。
+- 周期项先重排下一次再执行回调：回调里 `cancel(id)` 取消的是下一次，不是已经发生的这一次。
+- 定时器不自动跟随连接生命周期：连接关闭要 `cancelTimer`，或回调只捕获 `weak_ptr`。
+
+```mermaid
+sequenceDiagram
+    participant U as 调用方（owner 线程）
+    participant TQ as TimerQueue（heap + map）
+    participant FD as timerfd（本 loop 的 epoll）
+    participant K as 内核
+    U->>TQ: runAfter(0.05, cb) / addTimer
+    TQ->>TQ: push_heap；timers_[id] = timer
+    TQ->>FD: timerfd_settime(最早 when)
+    K-->>FD: 到点 → EPOLLIN
+    FD->>TQ: handleRead → read(timerfd) 清计数
+    TQ->>TQ: 弹出 when <= now；周期项先 rearm 下一次
+    TQ->>U: 执行 cb（仍在 owner 线程）
+    TQ->>FD: rearm 到新堆顶 / 空堆 disarm
+```
+
+| 操作 | 堆 | map | timerfd |
+| --- | --- | --- | --- |
+| `addTimer` | `push_heap` | 插入 `id -> Timer` | 重新指向堆顶 |
+| `cancel` | 旧节点留作惰性删除 | 摘除 | 重新指向新堆顶 |
+| 到期 | pop 到期项 | 一次性摘除 / 周期保留 | 重排后重新指向堆顶 |
+| 堆空 | 空 | 空 | 设 0 disarm |
+
+已知限制：
+
+- 取消的堆节点要等到期才释放；大量"注册很久、提前取消"的定时器会造成堆内存滞留（Day 18 可按需做定期重建或索引堆）。
+- 周期下限 1ms；不保证实时精度，loop 被慢回调阻塞时定时器会延迟。
+- 回调抛异常会被捕获并打印，不终止 loop；回调内部仍应自己保证不长时间阻塞。

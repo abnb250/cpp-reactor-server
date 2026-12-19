@@ -23,8 +23,8 @@
 
 - [x] 阻塞 TCP echo server
 - [x] 非阻塞 + epoll LT echo server
-- [ ] 单线程 Reactor 重构
-- [ ] 多线程 Reactor + 线程池
+- [x] 单线程 Reactor 重构
+- [x] 多线程 Reactor + 线程池
 - [ ] 定时器 / 心跳机制
 - [ ] 4 字节长度前缀协议（解决粘包/拆包）
 - [ ] 压测与性能瓶颈分析
