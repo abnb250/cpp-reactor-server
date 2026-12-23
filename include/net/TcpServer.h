@@ -35,6 +35,12 @@ public:
     TcpServer(const TcpServer& ) = delete;
     TcpServer& operator=(const TcpServer& ) = delete;
 
+    // day16新增，心跳配置
+    // timeoutSeconds <= 0：只回pong，不做空闲超时关闭
+    // timeoutSeconds >  0：超过该秒数没有收到对端任何字节，就关闭连接
+    void setHeartbeatTimeout(double timeoutSeconds);
+    double heartbeatTimeout() const { return heartbeatTimeout_; }
+
     void start();
     void stop();
 
@@ -49,6 +55,15 @@ public:
     std::size_t businessThreadNum() const {return bizThreadNum_; } //
     const std::string& name() const  {return name_; }
 
+    // day16 新增， 心跳观测，只读，不参与逻辑
+    std::uint64_t heartbeatPings() const {
+        return heartbeatPings_.load(std::memory_order_relaxed);
+    }
+
+    std::uint64_t heartbeatTimeouts() const {
+        return heartbeatTimeouts_.load(std::memory_order_relaxed);
+    }
+
     // add 只读计数
      std::uint64_t msgReceived() const { return msgReceived_.load(std::memory_order_relaxed); }
     std::uint64_t msgSent()     const { return msgSent_.load(std::memory_order_relaxed); }
@@ -58,6 +73,9 @@ public:
     int peakConnections() const { return peakConns_.load(std::memory_order_relaxed); }
 
 private:
+    // day16 新增， 心跳动作
+    void onHeartbeatTimer(EventLoop* ioloop);
+
     void onNewConnection(int connfd, const sockaddr_in& peer);
     void createConnectionInLoop(EventLoop* ioLoop, int connfd, const sockaddr_in& peer);
     // add
@@ -73,6 +91,11 @@ private:
     EventLoopThreadPool pool_;
     std::unique_ptr<ThreadPool> bizPool_; //
     std::map<EventLoop*, ConnectionMap> connMaps_;
+
+    // day16 新增：心跳配置与计数：
+    double heartbeatTimeout_ = 0.0;
+    std::atomic<std::uint64_t> heartbeatPings_{0};     // 收到的 ping 数
+    std::atomic<std::uint64_t> heartbeatTimeouts_{0};  // 因空闲被关闭的连接数
 
     MessageCallback messageCallback_;
     ConnectionCallback connectionCallback_;

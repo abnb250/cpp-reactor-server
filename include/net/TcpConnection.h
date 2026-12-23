@@ -2,6 +2,7 @@
 
 #include "base/Buffer.h"
 
+#include <chrono>
 #include <functional>
 #include <memory>
 #include <netinet/in.h>
@@ -20,10 +21,19 @@ public:
     using MessageCallback = std::function<void(const TcpConnectionPtr&, Buffer*)>;
     using CloseCallback = std::function<void(const TcpConnectionPtr&)>;
 
+    // day16 新增
+    // 和定时器同一套时钟：单调、只增不减
+    using Clock = std::chrono::steady_clock;
+    using TimePoint = Clock::time_point;
+
     static TcpConnectionPtr create(EventLoop* loop, int sockfd, const sockaddr_in& peerAddr);
 
     TcpConnection(EventLoop* loop, int sockfd, const sockaddr_in& peerAddr);
     ~TcpConnection();
+
+    // day16新增
+    // 最近一次收到对端字节的时刻；只在owner线程读写
+    TimePoint lastActiveTime() const {return lastActiveTime_; }
 
     int fd() const {return fd_; };
     bool connected () const {return connected_; }
@@ -59,6 +69,10 @@ private:
     bool fdClosed_ = false;
 
     std::string peerAddrStr_;
+
+    // day16 新增
+    // 只在handleRead() 的 n > 0 分支更新，send()/sendInLoop()不碰它
+    TimePoint lastActiveTime_;
 };
 
 }//namespace reactor

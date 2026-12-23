@@ -22,7 +22,9 @@ TcpConnectionPtr TcpConnection::create(EventLoop* loop, int sockfd, const sockad
 TcpConnection::TcpConnection(EventLoop* loop, int sockfd, const sockaddr_in& peerAddr) : 
     loop_(loop), 
     fd_(sockfd),
-    channel_(std::make_unique<Channel>(loop, sockfd)) {
+    channel_(std::make_unique<Channel>(loop, sockfd)),
+    lastActiveTime_(Clock::now())   // day16新增， 连接一建立就有起点。
+    {
 
     char ip[INET_ADDRSTRLEN] = {0};
     inet_ntop(AF_INET, &peerAddr.sin_addr, ip, sizeof(ip));
@@ -69,6 +71,11 @@ void TcpConnection::handleRead(){
     int savedErrno = 0;
     ssize_t n = inputBuffer_.readFd(fd_, &savedErrno);
     if(n > 0){
+        // day16新增
+        // 先刷新对端最近一次发送字节的时间，再进业务回调
+        // 任何字节都算：业务请求、ping、甚至半个包，只要对端还在发
+        lastActiveTime_ = Clock::now();
+
         if(messageCallback_) messageCallback_(shared_from_this(), &inputBuffer_);
     }
     else if(n == 0){

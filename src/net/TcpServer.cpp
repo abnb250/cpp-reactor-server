@@ -7,8 +7,11 @@
 #include <pthread.h>
 #include <unistd.h>
 
+#include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <utility>
+#include <vector>
 
 namespace reactor{
 
@@ -62,6 +65,20 @@ void TcpServer::setBusinessThreadCount(std::size_t n){
     bizThreadNum_ = n;
 }
 
+// day16 新增
+void TcpServer::setHeartbeatTimeout(double timeoutSeconds){
+    // 【常见坑】start() 之后扫描器已经在别的线程读这个值，再改就是数据竞争。
+    //   所以这里不是"警告后照样写"，而是"警告后直接拒绝"
+    if(started_){
+        std::fprintf(stderr,
+            "[server:%s] WARN: setHeartbeatTimeout() 必须在 start() 之前，已忽略\n",
+            name_.c_str());
+        return;
+    }
+    if(timeoutSeconds < 0.0) timeoutSeconds = 0.0;
+    heartbeatTimeout_ = timeoutSeconds;
+}
+
 //
 void TcpServer::start(){
     if(started_) return;
@@ -99,10 +116,68 @@ void TcpServer::start(){
         connMaps_.emplace(baseLoop_, ConnectionMap());
     }
 
+    // day16新增，装心跳扫描器
+    // 放在建表之后、listen 之前：
+    //   1) 每个 loop 一个周期项，周期项里只扫自己的连接表；
+    //   2) 用 runInLoop 注册，因为 runEvery 只能在 owner 线程调用；
+    //   3) 任务先入队，listen 后的建连接任务排在其后（FIFO）。
+    if(heartbeatTimeout_ > 0.0){
+        double check = heartbeatTimeout_ / 4;
+        if(check > 1.0) check = 1.0;
+        if(check < 0.05) check = 0.05;
+
+        for(auto& kv : connMaps_){
+            EventLoop* io = kv.first;
+            io->runInLoop([this, io, check](){
+                io->runEvery(check, [io, this]() {onHeartbeatTimer(io); });
+            });
+        }
+
+        std::printf("[server:%s] heartbeat: timeout=%.2fs check=%.2fs\n",
+                    name_.c_str(), heartbeatTimeout_, check);
+    }
+
     // 开始接入
     acceptor_.listen();
     std::printf("[server:%s] listening on %d io=%zu biz=%zu listnfd=%d\n",
                 name_.c_str(), port_, pool_.threadCount(), bizThreadNum_, acceptor_.listenfd());
+}
+
+// day16 新增，扫描回调，今天的核心20行
+void TcpServer::onHeartbeatTimer(EventLoop* ioLoop){
+    // 【P0】和这条连接的所有读写、关闭在同一个线程里，所以读 lastActiveTime_ 不用锁。
+    ioLoop->assertInLoopThread();
+
+    auto tableIt = connMaps_.find(ioLoop);
+    if(tableIt == connMaps_.end()) return;       // 表还没建好 / 已经清掉
+
+    const auto now = TcpConnection::Clock::now();
+    const auto timeout = std::chrono::duration_cast<TcpConnection::Clock::duration>(
+            std::chrono::duration<double>(heartbeatTimeout_));
+    const auto deadline = now - timeout;
+
+    // 【P0】先收集，后关闭。原因见小节三：shutdown 会触发 close 回调把当前项 erase。
+    std::vector<TcpConnectionPtr> victims;
+
+    for(const auto& kv : tableIt->second){
+        const TcpConnectionPtr& conn = kv.second;
+        if(conn->connected() && conn->lastActiveTime() <= deadline){
+            victims.push_back(conn);
+        }
+    }
+
+    for(const auto& conn : victims){
+        // 收集之后到关闭之前，可能被上层回调先关了；再判一次 connected。
+        if(!conn->connected()) continue;
+        heartbeatTimeouts_.fetch_add(1, std::memory_order_relaxed);
+        const double idle =
+            std::chrono::duration<double>(now - conn->lastActiveTime()).count();
+        std::printf("[heartbeat] idle timeout fd=%d peer=%s idle=%.2fs tid=%lu\n",
+                    conn->fd(), conn->peerAddrString().c_str(), idle, currentTid());
+        
+        // 【P0-5】走正常关闭：shutdown → handleClose → DEL → close → closeCallback。
+        conn->shutdown();
+    }
 }
 
 // change  base线程
@@ -174,6 +249,21 @@ void TcpServer::createConnectionInLoop(EventLoop* ioLoop, int connfd, const sock
 
 //  add  io线程  搬与算的分界线
 void TcpServer::onMessage(EventLoop* ioLoop, const TcpConnectionPtr& conn, Buffer* buf){
+    // day16 新增： 心跳控制帧
+    // 必须在computeCallback/业务池分支之前
+    // 空指针不进池，不被慢业务排队，也不算业务消息
+    // 【day17预留】这里现在只认，一次recv恰好拿到完整的“ping\n”
+    // 半包/粘包/多包 由明天的长度前缀帧层处理
+    if(buf->readableBytes() == 5 && std::memcmp(buf->peek(), "ping\n", 5) == 0){
+        buf->retrieve(5);
+        heartbeatPings_.fetch_add(1, std::memory_order_relaxed);  // 【P1-2】只加计数
+        if(conn->connected()){
+            conn->send("pong\n");
+        }
+        return;
+    }
+
+
     // 没配业务计算
     if(!computeCallback_){
         if(messageCallback_) messageCallback_(conn, buf);
@@ -241,6 +331,16 @@ void TcpServer::onMessage(EventLoop* ioLoop, const TcpConnectionPtr& conn, Buffe
 // change  关闭
 void TcpServer::stop(){
     if(!started_ || stopped_) return;
+
+    // day16新增
+        if (heartbeatTimeout_ > 0.0) {
+        std::printf("[heartbeat] stats: timeout=%.2fs pings=%llu idleClosed=%llu\n",
+                    heartbeatTimeout_,
+                    static_cast<unsigned long long>(heartbeatPings()),
+                    static_cast<unsigned long long>(heartbeatTimeouts()));
+    }
+
+
     stopped_ = true;
 
     acceptor_.stop();
