@@ -94,3 +94,9 @@ target_link_libraries(day14_bench PRIVATE reactor_net)
 
 add_executable(day15_timer_test examples/day15_timer_test.cpp)
 target_link_libraries(day15_timer_test PRIVATE reactor_net)
+
+add_executable(day16_heartbeat_server examples/day16_heartbeat_server.cpp)
+target_link_libraries(day16_heartbeat_server PRIVATE reactor_net)
+
+add_executable(day16_heartbeat_client examples/day16_heartbeat_client.cpp)
+target_link_libraries(day16_heartbeat_client PRIVATE Threads::Threads)
