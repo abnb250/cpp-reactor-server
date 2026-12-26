@@ -163,6 +163,8 @@ void TcpServer::onHeartbeatTimer(EventLoop* ioLoop){
         const TcpConnectionPtr& conn = kv.second;
         if(conn->connected() && conn->lastActiveTime() <= deadline){
             victims.push_back(conn);
+            // 临时反例：边遍历边erase：
+            // conn->shutdown();   // closeCallback_ 会 erase 当前 map 节点
         }
     }
 
@@ -234,6 +236,14 @@ void TcpServer::createConnectionInLoop(EventLoop* ioLoop, int connfd, const sock
 
     // 注册读事件
     conn->connectEstablished();
+
+    // ---- 临时反例：每个连接只挂一次 runAfter，之后不重置 ----
+    // if (heartbeatTimeout_ > 0.0) {
+    //     std::weak_ptr<TcpConnection> weakConn = conn;
+    //     ioLoop->runAfter(heartbeatTimeout_, [weakConn]() {
+    //         if (auto c = weakConn.lock()) c->shutdown();
+    //     });
+    // }
 
     // 计数
     const int now = activeConns_.fetch_add(1, std::memory_order_relaxed) + 1;

@@ -338,3 +338,35 @@ sequenceDiagram
 - 取消的堆节点要等到期才释放；大量"注册很久、提前取消"的定时器会造成堆内存滞留（Day 18 可按需做定期重建或索引堆）。
 - 周期下限 1ms；不保证实时精度，loop 被慢回调阻塞时定时器会延迟。
 - 回调抛异常会被捕获并打印，不终止 loop；回调内部仍应自己保证不长时间阻塞。
+
+---
+
+## 16. 心跳与空闲超时（Day 16）
+
+- 应用层心跳：客户端 `ping\n`，服务端在 `TcpServer::onMessage` 的 G0 最前面拦截，
+  直接回 `pong\n`，不进入 computeCallback_ / 业务线程池。
+- 活跃时间：`TcpConnection::lastActiveTime_`（steady_clock），只在 `handleRead`
+  的 `n > 0` 分支更新；send / pong / handleWrite 不更新。
+- 超时驱动：每个 EventLoop 在 start() 时注册一个 `runEvery(check)` 扫描器，
+  check = clamp(timeout/4, 50ms, 1s)；只扫描自己这个 loop 的 `connMaps_[io]`。
+  扫描回调在 owner 线程执行，读 lastActiveTime_ 不需要锁。
+- 关闭路径：扫描器收集超时连接 → `conn->shutdown()` → `handleClose()` 原有路径
+  （EPOLL_CTL_DEL → close → closeCallback_ 里 erase 连接表并通知上层）。
+- 边界：今天的 ping/pong 是临时文本协议，无分帧；半包/粘包留到 Day 17 的长度前缀帧层。
+  超时关闭是立即关闭，不排空 outputBuffer（Day 18 可做优雅关闭）。
+
+```mermaid
+flowchart LR
+    subgraph IO["io EventLoop 线程"]
+        R["handleRead(): 收到字节<br/>lastActiveTime = now"] --> M["TcpServer::onMessage"]
+        M -->|"ping\n"| P["conn->send(pong\n)"]
+        M -->|其它| B["业务 / 业务线程池"]
+        T["runEvery(check) 扫描器"] --> S["onHeartbeatTimer(io)<br/>遍历 connMaps_[io]"]
+        S -->|"now - lastActive >= timeout"| V["victims 收集"]
+        V --> C["conn->shutdown()"]
+        C --> H["handleClose()<br/>DEL → close → closeCallback"]
+        H --> E["连接表 erase + 上层 offline"]
+    end
+```
+
+---

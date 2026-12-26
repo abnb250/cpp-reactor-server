@@ -771,3 +771,31 @@ runExpired 弹出后仍检查 `cancelled` 与 map 中是否存在。
 day15_timer_test：periodic tick 恰好 3 次；grep -c 'UNEXPECTED' 为 0。
 
 ---
+
+## Day 16: 空闲扫描时边遍历连接表边 shutdown，ASan 报 heap-use-after-free
+
+### 现象
+静默客户端连接后，服务端心跳扫描回合一到，进程报
+"AddressSanitizer: heap-use-after-free"，调用栈落在
+std::_Rb_tree_increment / TcpServer::onHeartbeatTimer。
+去掉 ASan 后有时能跑过，有时直接 Segmentation fault。
+
+### 定位
+onHeartbeatTimer() 用 range-for 遍历 connMaps_[ioLoop]，
+命中超时连接时在循环体里直接 conn->shutdown()；
+shutdown → handleClose → closeCallback_ 里
+it->second.erase(c->fd()) 把当前 map 节点删掉。
+循环回到头部执行 ++it 时，迭代器已失效 → 读已释放的 map 节点。
+
+### 修复
+遍历阶段只收集 std::vector<std::shared_ptr<TcpConnection>> victims；
+range-for 结束后再遍历 victims 调 shutdown()。
+victims 持有 shared_ptr，保证"决定关闭"到"真正关闭"之间对象存活；
+关闭前再判一次 conn->connected()，防止被别的路径先关。
+
+### 验证
+同一静默客户端用例在 ASan 下不再报 heap-use-after-free；
+day16_heartbeat_check.sh 输出 [RESULT] PASS；
+服务端日志顺序为 idle timeout → [conn] closed → [conn] offline。
+
+---
