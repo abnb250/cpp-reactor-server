@@ -799,3 +799,29 @@ day16_heartbeat_check.sh 输出 [RESULT] PASS；
 服务端日志顺序为 idle timeout → [conn] closed → [conn] offline。
 
 ---
+
+## Day 17：删掉 TLV 内层 Len 边界检查，ASan 报 heap-buffer-overflow
+
+### 现象
+外层长度 3、payload 为 `10 FF FF`（Data TLV 声称 Value 长 65535，实际没有 Value）的
+客户端发到 ASan 构建的 day17_framing_server，进程报
+"AddressSanitizer: heap-buffer-overflow"；栈在 decodeFrame 里构造 std::string 时读越界。
+去掉 ASan 后有时打印乱码、有时 Segmentation fault，但外层长度检查完全通过。
+
+### 定位
+decodeFrame 先确认 N=3 在 [3, 65536] 内且 Buffer 有 4+3 字节，进入 TLV 循环后
+读 Len 后只用了 uint16_t，没有任何 "Len <= payload 还剩多少" 的校验。
+std::string(payload + offset, valueLength) 从 7 字节 Buffer 的 value 位置往后读 65535 字节，
+越过 vector 的堆分配边界。外层长度保护的是整块 payload，不保护内层 TLV 的 Len。
+
+### 修复
+在构造 Value 之前检查 static_cast<size_t>(valueLength) <= n - offset
+（offset 已推进过 3 字节 TLV 头；n 是外层 payload 长度，不是 Buffer 总可读量）。
+失败返回 DecodeStatus::kProtocolError；TcpServer 记录 protocolErrors_、日志含 reason、
+调用 conn->shutdown() 走统一关闭；整个帧不消费、不派发任何 TLV。
+
+### 验证
+临时注释守卫可稳定复现 ASan heap-buffer-overflow；恢复后同一输入被拒并关闭：
+[protocol] reject ... reason=TLV value length 65535 exceeds remaining payload 0
+day17_protocol_test 的 reject-tlv-length-overflow 与
+scripts/day17_framing_check.py 的 reject and close: inner TLV len 0xffff > remaining payload 均 PASS。

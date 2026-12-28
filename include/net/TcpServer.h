@@ -72,6 +72,24 @@ public:
     int activeConnections() const { return activeConns_.load(std::memory_order_relaxed); }
     int peakConnections() const { return peakConns_.load(std::memory_order_relaxed); }
 
+    // day17新增，新增两个只读观测计数
+    // ---- 【P1-2】块 C5.6：帧层观测（只读，不参与逻辑）----
+    // framesReceived：完整通过 decodeFrame 的帧数（含 Ping 控制帧、含未知 TLV 帧）
+    // protocolErrors ：decodeFrame 返回 kProtocolError 的次数（每条坏连接只加一）
+    // std::uint64_t framesReceived() const {
+    //     return framesReceived_.load(std::memory_order_relaxed);
+    // }
+    // std::uint64_t protocolErrors() const {
+    //     return protocolErrors_.load(std::memory_order_relaxed);
+    // }
+    std::uint64_t framesReceived() const{
+        return framesReceived_.load(std::memory_order_relaxed);
+    }
+    std::uint64_t protocolErrors() const{
+        return protocolErrors_.load(std::memory_order_relaxed);
+    }
+
+
 private:
     // day16 新增， 心跳动作
     void onHeartbeatTimer(EventLoop* ioloop);
@@ -108,6 +126,13 @@ private:
     std::atomic<std::size_t>   peakPending_{0};
     std::atomic<int>           activeConns_{0};
     std::atomic<int>           peakConns_{0}; 
+
+    // day17新增，计数
+    // ---- 【P1-2】块 D6.2：帧层计数（io 线程 fetch_add，base 线程读数）----
+    // std::atomic<std::uint64_t> framesReceived_{0};
+    // std::atomic<std::uint64_t> protocolErrors_{0};
+    std::atomic<std::uint64_t> framesReceived_{0};
+    std::atomic<std::uint64_t> protocolErrors_{0};
 
     bool started_ = false;
     bool stopped_ = false;

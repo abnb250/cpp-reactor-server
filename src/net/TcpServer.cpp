@@ -1,6 +1,7 @@
 #include "net/TcpServer.h"
 
 #include "net/EventLoop.h"
+#include "net/Protocol.h"
 #include "base/ThreadPool.h"
 
 #include <arpa/inet.h>
@@ -257,86 +258,127 @@ void TcpServer::createConnectionInLoop(EventLoop* ioLoop, int connfd, const sock
     if(connectionCallback_) connectionCallback_(conn);
 }
 
-//  add  io线程  搬与算的分界线
-void TcpServer::onMessage(EventLoop* ioLoop, const TcpConnectionPtr& conn, Buffer* buf){
-    // day16 新增： 心跳控制帧
-    // 必须在computeCallback/业务池分支之前
-    // 空指针不进池，不被慢业务排队，也不算业务消息
-    // 【day17预留】这里现在只认，一次recv恰好拿到完整的“ping\n”
-    // 半包/粘包/多包 由明天的长度前缀帧层处理
-    if(buf->readableBytes() == 5 && std::memcmp(buf->peek(), "ping\n", 5) == 0){
-        buf->retrieve(5);
-        heartbeatPings_.fetch_add(1, std::memory_order_relaxed);  // 【P1-2】只加计数
-        if(conn->connected()){
-            conn->send("pong\n");
+// day17 change 只做拆帧和TLV分派
+// ---- 【P0-2】【P0-5】块 G：onMessage —— 先拆帧，再按 TLV 分派；控制面不进池 ----
+void TcpServer::onMessage(EventLoop* ioLoop, const TcpConnectionPtr& conn, Buffer* buf) {
+    // ---- G0：帧循环。一次 recv 可能有多帧；拆到 NeedMore / 错误 / 连接没了才退出 ----
+    while (conn->connected() && buf->readableBytes() > 0) {
+        const protocol::DecodeResult msg = protocol::decodeFrame(*buf);
+
+        // 【P0-2】不完整不是错误：一个字节都不动，等下一次 EPOLLIN 再进来。
+        if (msg.status == protocol::DecodeStatus::kNeedMore) return;
+
+        // 【P0-6】遇到坏长度/坏 TLV：记一笔、写日志、走正常关闭路径，直接 return。
+        //   不在 io 线程 throw，不直接 ::close(fd)，也不试图跳过坏帧找下一帧。
+        if (msg.status == protocol::DecodeStatus::kProtocolError) {
+            protocolErrors_.fetch_add(1, std::memory_order_relaxed);
+            std::fprintf(stderr,
+                "[protocol] reject fd=%d peer=%s reason=%s buffered=%zu\n",
+                conn->fd(), conn->peerAddrString().c_str(),
+                msg.error.c_str(), buf->readableBytes());
+            conn->shutdown();   // shutdown → handleClose → remove/close/closeCallback
+            return;
         }
-        return;
-    }
 
+        // 到这里一帧已经完整通过结构校验，且已从 buf 消费。
+        framesReceived_.fetch_add(1, std::memory_order_relaxed);
 
-    // 没配业务计算
-    if(!computeCallback_){
-        if(messageCallback_) messageCallback_(conn, buf);
-        return;
-    }
+        // ---- G1：帧内每个 TLV 依次分派 ----
+        for (const protocol::Tlv& field : msg.fields) {
+            if (!conn->connected()) return;
 
-    // 搬 —— 把字节从buffer里面搬出来
-    // 不能把buf或buf->peak()传给池，inputbuffer_是连接的成员，下一轮handleRead会覆盖它
-    // 池线程去读它 = 读一个正在被io线程改的内存 = 数据错乱/ASan UAF
-    // 代价是用一次拷贝，换取池里不知道buffer存在
-    std::string req = buf->retrieveAllAsString();
-    if(req.empty()) return;
-
-    msgReceived_.fetch_add(1, std::memory_order_relaxed);
-
-    // 对照组，没开池，就地算
-    if(!bizPool_){
-        std::string resp = computeCallback_(req);
-        if(conn->connected()) conn->send(resp);
-        msgSent_.fetch_add(1, std::memory_order_relaxed);
-        return;
-    }
-
-    // 算 —— 打包成池任务（捕获三样，回投runInLoop
-    // 捕获三样东西，一个都不许多：
-    // req —— 值拷贝，输入。
-    // conn —— shared_ptr 值拷贝：保证任务执行期间连接对象还活着，且能判connected（）
-    // ioLoop —— 裸指针，回投用。EventLoopThreadPool 保证stop（）前都活着
-
-    // 池任务里不持有强引用，只留一个观察者
-    std::weak_ptr<TcpConnection> weakConn = conn;
-
-    const bool accept = bizPool_->enqueue(
-        [this, weakConn, ioLoop, req = std::move(req)]() mutable{
-            std::string resp = computeCallback_(req);
-
-            ioLoop->runInLoop(
-                [this, weakConn, resp = std::move(resp)](){
-                    if(auto c = weakConn.lock()){      // 连接还活着才发
-                        if(c->connected()) c->send(resp);
-                        msgSent_.fetch_add(1, std::memory_order_relaxed);
-                    }
+            // ---- 【P0-5】控制面：Ping 在 io 线程立即回 Pong，绝不进业务池 ----
+            if (field.type == protocol::kTypePing) {
+                heartbeatPings_.fetch_add(1, std::memory_order_relaxed);
+                std::string wire;
+                const std::vector<protocol::Tlv> reply{
+                    protocol::Tlv{protocol::kTypePong, {}}};
+                if (!protocol::encodeFrame(reply, wire)) {
+                    // 常量 Pong 不可能超限；真发生说明 encodeFrame 被改坏了。
+                    std::fprintf(stderr, "[protocol] failed to encode pong fd=%d\n",
+                                 conn->fd());
+                    return;
                 }
-            );
-        }
-    );
+                conn->send(wire);   // 仍在 owner 线程；输出缓冲/EPOLLOUT 由 TcpConnection 管
+                continue;
+            }
 
-    if(!accept){
-        msgRejected_.fetch_add(1, std::memory_order_relaxed);
-        std::fprintf(stderr,"[server:%s] biz pool rejeceted (shutting down), drop fd=%d\n",
+            // Pong（服务端收到通常是协议误用）、未知 Type：忽略语义，但不报错。
+            if (field.type != protocol::kTypeData) continue;
+
+            // 【P0-5】没有业务计算回调：合法的 Data 没人消费，就到此为止。
+            //   旧 messageCallback_ 不认识帧，今天不调用它来“兜底”。
+            if (!computeCallback_) continue;
+
+            // ---- G2：搬 —— 只把 Data 的 Value 拷成值，后续绝不持有 Buffer / msg ----
+            std::string req = field.value;
+            msgReceived_.fetch_add(1, std::memory_order_relaxed);
+
+            // ---- G3：无业务池（Day 13/14 对照组）——在 io 线程就地算 ----
+            if (!bizPool_) {
+                std::string resp = computeCallback_(req);
+                std::string wire;
+                const std::vector<protocol::Tlv> reply{
+                    protocol::Tlv{protocol::kTypeData, resp}};
+                if (!protocol::encodeFrame(reply, wire)) {
+                    // 业务把响应撑爆了：不能发半截裸数据。记一行，丢弃这个响应。
+                    std::fprintf(stderr,
+                        "[protocol] response too large fd=%d bytes=%zu\n",
+                        conn->fd(), resp.size());
+                    continue;
+                }
+                if (conn->connected()) conn->send(wire);
+                msgSent_.fetch_add(1, std::memory_order_relaxed);
+                continue;
+            }
+
+            // ---- 【P0-5】G4：算 —— 只捕获值、weak_ptr、ioLoop；回投后才碰连接 ----
+            std::weak_ptr<TcpConnection> weakConn = conn;
+            const bool accepted = bizPool_->enqueue(
+                [this, ioLoop, weakConn, req = std::move(req)]() mutable {
+                    std::string resp = computeCallback_(req);
+                    std::string wire;
+                    const std::vector<protocol::Tlv> reply{
+                        protocol::Tlv{protocol::kTypeData, resp}};
+                    if (!protocol::encodeFrame(reply, wire)) {
+                        // 在池线程里不能抛异常、不能碰 conn；只报告并丢弃响应。
+                        std::fprintf(stderr,
+                            "[protocol] response too large, drop response bytes=%zu\n",
+                            resp.size());
+                        return;
+                    }
+                    ioLoop->runInLoop([this, weakConn, wire = std::move(wire)]() {
+                        if (auto c = weakConn.lock()) {
+                            if (c->connected()) c->send(wire);
+                            msgSent_.fetch_add(1, std::memory_order_relaxed);
+                        }
+                        // 锁不到 = 连接已关（可能被心跳踢了），响应丢弃，正确。
+                    });
+                });
+
+            if (!accepted) {
+                // 只有关停期池会拒收，和 Day 14 一样走正常收尾。
+                msgRejected_.fetch_add(1, std::memory_order_relaxed);
+                std::fprintf(stderr,
+                    "[server:%s] biz pool rejected (shutting down), drop fd=%d\n",
                     name_.c_str(), conn->fd());
-        conn->shutdown();
-        return;
-    }
+                conn->shutdown();
+                return;
+            }
 
-    // 采样队列水位
-    if((msgReceived_.load(std::memory_order_relaxed) & 0xFFu) == 0){
-        const std::size_t depth = bizPool_->pendingTasks();
-        std::size_t prev = peakPending_.load(std::memory_order_relaxed);
-        while(depth > prev &&
-            !peakPending_.compare_exchange_weak(prev, depth, std::memory_order_relaxed)){}
-    } 
+            // ---- G5：每 256 条 Data 采样一次池队列水位（测量不进热路径）----
+            if ((msgReceived_.load(std::memory_order_relaxed) & 0xFFu) == 0) {
+                const std::size_t depth = bizPool_->pendingTasks();
+                std::size_t prev = peakPending_.load(std::memory_order_relaxed);
+                while (depth > prev &&
+                       !peakPending_.compare_exchange_weak(
+                           prev, depth, std::memory_order_relaxed)) {
+                }
+            }
+        }
+    }
 }
+
 
 // change  关闭
 void TcpServer::stop(){
@@ -348,6 +390,11 @@ void TcpServer::stop(){
                     heartbeatTimeout_,
                     static_cast<unsigned long long>(heartbeatPings()),
                     static_cast<unsigned long long>(heartbeatTimeouts()));
+        // day17新增
+        std::printf("[protocol] stats: frames=%llu errors=%llu\n",
+                    static_cast<unsigned long long>(framesReceived()),
+                    static_cast<unsigned long long>(protocolErrors()));
+
     }
 
 

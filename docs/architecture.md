@@ -370,3 +370,50 @@ flowchart LR
 ```
 
 ---
+
+## 17. 长度前缀帧与 TLV（Day 17）
+
+### 17.1 三层职责
+- 连接层：TcpConnection 管 fd、inputBuffer_、读写与关闭；handleRead 读到字节后刷新 lastActiveTime_。
+- 协议层：Protocol.h/.cpp 只负责线上格式的编码、解码与边界校验，不认识 socket / EventLoop。
+- 分派层：TcpServer::onMessage 先拆帧，再按 TLV 分派；心跳在 io 线程处理，Data 走业务回调/线程池。
+
+### 17.2 线格式
+- 帧：4 字节大端 uint32 length + length 字节 payload。
+- length 只表示 payload 长度，不包含自身 4 字节；取值范围 3..65536。
+- payload 是至少一个完整 TLV，必须刚好铺满 length 字节。
+- TLV：Type 1 字节 + Len 2 字节大端 + Value；Len 只表示 Value 长度。
+- 单 TLV 的 Value 最大 65533 字节（65536 - 3）。
+- Type：0x01 Ping、0x02 Pong（Len 必须为 0）、0x10 Data；未知 Type 结构合法时忽略。
+- 十六进制示例：
+  Ping  = 00 00 00 03 01 00 00
+  Pong  = 00 00 00 03 02 00 00
+  Data "hi" = 00 00 00 05 10 00 02 68 69
+
+### 17.3 解码状态机
+- kFrame：完整帧通过校验，retrieve(4 + length)，返回 fields。
+- kNeedMore：合法帧尚未到齐，不消费任何字节，等下一次 EPOLLIN。
+- kProtocolError：非法长度/TLV/控制字段，不消费、不派发，由调用方关连接。
+- 校验顺序：4 字节头 → N 范围 → 正文是否到齐 → payload 内每个 TLV 的 Len 与剩余量 → 控制字段语义。
+- 结构校验整帧通过后才消费和派发，异常帧不会产生半个包的副作用。
+
+### 17.4 onMessage 分派流程
+- while 循环连续拆完当前 Buffer 中能拆的帧；只有 kNeedMore 或错误才退出。
+- kNeedMore：保留剩余字节，等下次 handleRead。
+- kProtocolError：protocolErrors_++、打印 [protocol] reject、conn->shutdown()、return。
+- Ping TLV：heartbeatPings_++，在 io 线程 encode Pong 帧并 conn->send；不进业务池。
+- Data TLV：拷贝 Value 成 std::string，走 computeCallback_ → 业务池 → runInLoop → conn->send(encodeFrame(Data, resp))。
+- Pong/未知 Type：忽略语义；没有 computeCallback_ 时 Data 不处理。
+- Day17 起旧 messageCallback_ 不再被 onMessage 调用，Day16 的裸 ping\n 文本协议不再兼容。
+
+### 17.5 心跳与计数
+- 帧拆分改变，Day16 的 lastActiveTime_ 更新点和 onHeartbeatTimer 扫描器不变。
+- heartbeatPings_ 统计合法 Ping TLV；framesReceived_ 统计完整帧；protocolErrors_ 统计协议错误。
+- msgReceived_/msgSent_ 按 Data TLV 和对应响应统计。
+- 协议错误和心跳超时都走 shutdown → handleClose → remove/close/closeCallback 的统一关闭路径。
+
+### 17.6 已知限制
+- 不保证业务线程池并发处理多个 Data 时的响应顺序；需顺序应在业务层带序号。
+- 没有校验和、版本协商、压缩、加密、自动重同步；坏帧直接关连接。
+- 64KB 上限只限制单帧解析与内存边界，不解决 slowloris；lastActiveTime_ 仍是字节级。
+- 业务响应超过编码上限时当前策略是记录日志并丢弃响应，不发送裸响应。

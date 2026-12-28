@@ -1,6 +1,6 @@
 # cpp-reactor-server
 
-一个从零实现的 C++17 Linux epoll Reactor 高并发网络服务器，用于学习 C++ 后端 / 服务器开发。
+一个从零实现的 C++17 Linux `epoll` Reactor 网络服务器，用于学习 Linux 系统编程、事件驱动并发与二进制协议，目标方向是嵌入式 Linux 应用 / 系统。
 
 > 项目驱动学习，拒绝只输入不输出。  
 > 每天一个 GitHub commit，用输出倒逼输入。
@@ -10,26 +10,44 @@
 ## 项目目标
 
 - 从零实现基于 `epoll` 的 Reactor 网络服务器
-- 掌握非阻塞 IO、IO 多路复用、线程池、定时器、心跳机制
-- 解决 TCP 粘包/拆包，实现自定义长度协议
-- 最终演进为“基于 Reactor 的高并发多人游戏服务器”
-- 为 2027 年暑期实习和开源之夏（OSPP）积累硬核项目经历
+- 掌握 Linux 用户态系统编程：socket、epoll、eventfd、timerfd、非阻塞 IO、线程同步
+- 理解事件驱动 Reactor、主从线程模型、定时器与心跳、跨线程任务回投
+- 用长度前缀划分消息边界，用 TLV 承载可扩展字段，为设备接入、状态上报、控制命令等二进制协议打基础
+- 通过 ASan / UBSan / TSan、单元测试和可复现的压测数据验证实现
+- 目标：为嵌入式 Linux 应用 / 系统方向的实习积累能讲清原理、能现场定位问题的项目经历
+
+---
+
+## 与嵌入式方向的关系
+
+本项目是 **Linux 用户态的系统编程 / 网络并发项目**，不是 MCU 裸机、RTOS 或内核驱动项目；但它练的是嵌入式 Linux 应用 / 系统岗位同样会追问的用户态基本功：
+
+- **系统调用与 fd**：`epoll_wait`、`accept4`、`readv`、`send(..., MSG_NOSIGNAL)`、`eventfd`、`timerfd`、非阻塞 IO，以及 `EPOLL_CTL_DEL → close → 回调` 的 fd 生命周期和关闭顺序。
+- **内存与对象生命周期**：用 RAII 和 `shared_ptr / weak_ptr` 管理连接对象，排查过遍历连接表时 `erase` 导致的 heap-use-after-free。
+- **并发模型**：一条连接固定归属一个 io 线程；跨线程不直接碰连接，而是 `runInLoop / queueInLoop` + `eventfd` 投递；耗时业务进线程池，结果回投 owner 线程。
+- **二进制协议与字节序**：4 字节大端长度前缀、TLV 的 1 字节 Type / 2 字节大端 Len、`ntohl`、边界校验、半包 / 粘包处理。其解析思路可迁移到串口、CAN 等二进制帧协议；本项目本身尚未接入这些硬件总线。
+- **调试与验证**：GDB、ASan、UBSan、TSan、strace、tcpdump，以及针对恶意长度的单元测试。
+
+**当前边界**：测试环境为 x86_64 WSL2 上的 Ubuntu，尚未做 ARM 交叉编译、开发板实测、内核驱动、设备树、UART / I2C / SPI / CAN；不把本项目包装成板级或驱动经验。
 
 ---
 
 ## 当前进度
 
-> 更新时间：2026-10-14
+> 更新时间：2026-12-28　｜　当前阶段：**Day 1–17 已完成，下一步 Day 18 压测收尾**
 
-- [x] 阻塞 TCP echo server
-- [x] 非阻塞 + epoll LT echo server
-- [x] 单线程 Reactor 重构
-- [x] 多线程 Reactor + 线程池
-- [ ] 定时器 / 心跳机制
-- [ ] 4 字节长度前缀协议（解决粘包/拆包）
-- [ ] 压测与性能瓶颈分析
-- [ ] 游戏业务层：登录、匹配、AOI、状态同步
-- [ ] 存储层：Redis 排行榜、MySQL 持久化
+- [x] 阻塞 TCP echo server（Day 1）
+- [x] 非阻塞 + epoll LT echo server（Day 2–3）
+- [x] 单线程 Reactor：`EventLoop`、`EpollPoller`、`Channel`、`Acceptor`、`TcpConnection`、`Buffer`（Day 4–9）
+- [x] `ThreadPool` 与业务线程池（Day 10、Day 14）
+- [x] `EventLoopThread`、主从 Reactor、新连接轮询分配（Day 11–12）
+- [x] `runInLoop / queueInLoop` + `eventfd` 跨线程唤醒（Day 13）
+- [x] 最小堆 `TimerQueue` + `timerfd`（Day 15）
+- [x] 应用层心跳与空闲超时（Day 16）
+- [x] 4 字节长度前缀分帧、TLV payload、半包 / 粘包 / 异常长度处理（Day 17）
+- [ ] Day 18：完成最终压测并记录连接数 / QPS / P99，收尾 README 与 debug-log
+
+> **协议兼容性说明**：Day 17 已将线上协议切换为“长度前缀 + TLV”。Day 12–16 的裸字节 echo 示例、Day 16 的裸文本 `ping\n` 心跳都是历史阶段代码，不能与 Day 17 的服务端互通；当前验收使用 `day17_*`。
 
 ---
 
@@ -37,55 +55,93 @@
 
 - 语言：C++17
 - 构建：CMake
-- 平台：Ubuntu / WSL2
-- 网络：Linux socket、epoll、eventfd、timerfd
+- 平台：Ubuntu / WSL2（Linux 用户态，x86_64）
+- 网络：Linux socket、epoll、eventfd、timerfd、非阻塞 IO
 - 并发：pthread / std::thread、互斥锁、条件变量、原子变量
-- 调试：GDB、Valgrind、ASan、UBSan、日志
-- 测试：netcat、curl、自定义压测脚本
+- 系统编程：文件描述符生命周期、内存与对象生命周期、字节序、非阻塞读写、信号处理
+- 调试：GDB、Valgrind、ASan、UBSan、TSan、strace、tcpdump
+- 测试：netcat、Python 3、自定义 C++ 验收 / 压测程序
 
 ---
 
 ## 编译与运行
 
+以下命令都在仓库根目录执行。
+
 ### 环境依赖
 
 ```bash
-sudo apt install build-essential cmake gdb valgrind netcat-openbsd
+sudo apt install build-essential cmake gdb valgrind netcat-openbsd python3 strace tcpdump
 ```
 
 ### 编译
 
-```bash
-mkdir -p build && cd build
-cmake ..
-make -j$(nproc)
-```
-
-### 运行示例
+项目用 `REACTOR_SAN` 区分构建用途：
 
 ```bash
-# 阻塞 echo server
-./bin/echo_blocking
+# 功能 / 内存错误：ASan + UBSan
+cmake -S . -B build -DREACTOR_SAN=asan
+cmake --build build -j"$(nproc)"
 
-# 非阻塞 epoll LT echo server
-./bin/echo_epoll_lt
+# 纯性能构建：无 sanitizer，-O2；压测必须用这一套
+cmake -S . -B build-none -DREACTOR_SAN=none
+cmake --build build-none -j"$(nproc)"
 
-# Reactor 服务器
-./bin/echo_reactor
+# 可选：数据竞争检查
+cmake -S . -B build-tsan -DREACTOR_SAN=tsan
+cmake --build build-tsan -j"$(nproc)"
 ```
 
-### 测试
+可执行文件输出在 `build/bin/`、`build-none/bin/`、`build-tsan/bin/`。
+
+### 当前协议快速验证（Day 17）
+
+终端 A 启动带帧协议和心跳的服务端：
 
 ```bash
-# 使用 netcat 测试
-nc 127.0.0.1 8888
+./build/bin/day17_framing_server 9417 2 2.0 60
+# 参数：[port] [ioThreads] [heartbeatSec] [runSeconds]
+# runSeconds=60：60 秒后自动停止并打印统计；0=常驻
 ```
 
-多客户端并发测试：
+终端 B 用 Python 标准库发送一个 Ping TLV 帧：
 
 ```bash
-for i in {1..10}; do nc 127.0.0.1 8888 & done
+python3 - <<'PY'
+import socket
+
+s = socket.create_connection(("127.0.0.1", 9417), timeout=2)
+s.settimeout(2)
+s.sendall(bytes.fromhex("00 00 00 03 01 00 00"))  # length=3，Ping TLV
+print("recv hex:", s.recv(64).hex(" "))
+s.close()
+PY
 ```
+
+预期：
+
+```text
+recv hex: 00 00 00 03 02 00 00
+```
+
+自动验收：
+
+```bash
+# 纯解析测试：线格式、任意切点半包、粘包、边界与非法输入（14 个断言）
+./build/bin/day17_protocol_test
+
+# 端到端验收：脚本自己拉起 day17_framing_server，共 19 个检查
+python3 scripts/day17_framing_check.py
+```
+
+预期分别输出：
+
+```text
+[RESULT] PASS (14 checks)
+[RESULT] PASS (19 checks)
+```
+
+`day17_framing_check.py` 覆盖：Ping/Pong、一次发送多个帧、8 个半包切点、二进制 Value、65536 字节 payload 边界、7 种非法输入被关闭、心跳保持与静默超时。脚本默认使用 `./build/bin/day17_framing_server`，并占用端口 `9417`。
 
 ---
 
@@ -96,103 +152,200 @@ cpp-reactor-server/
 ├── CMakeLists.txt
 ├── README.md
 ├── docs/
-│   ├── architecture.md      # 架构设计文档
-│   └── debug-log.md         # 真实 Bug 排查记录
+│   ├── architecture.md          # 架构、协议与状态机设计
+│   └── debug-log.md             # 真实 Bug 排查记录
 ├── include/
-│   ├── net/                 # 网络模块头文件
-│   └── base/                # 基础工具头文件
+│   ├── base/
+│   │   ├── Buffer.h
+│   │   └── ThreadPool.h
+│   └── net/
+│       ├── Acceptor.h
+│       ├── Channel.h
+│       ├── EpollPoller.h
+│       ├── EventLoop.h
+│       ├── EventLoopThread.h
+│       ├── EventLoopThreadPool.h
+│       ├── TcpConnection.h
+│       ├── TcpServer.h
+│       ├── TimerQueue.h
+│       └── Protocol.h           # Day 17：长度前缀帧 + TLV 编解码
 ├── src/
-│   ├── net/                 # 网络模块实现
-│   └── base/                # 基础工具实现
+│   ├── base/                    # Buffer、ThreadPool 实现
+│   └── net/                     # 网络模块与 Protocol 实现
 ├── examples/
-│   ├── echo_blocking.cpp    # 阻塞 echo
-│   ├── echo_epoll_lt.cpp    # epoll LT echo
-│   └── echo_reactor.cpp     # Reactor 服务器
+│   ├── echo_blocking.cpp        # Day 1：阻塞 echo
+│   ├── echo_epoll_lt.cpp        # Day 2–3：非阻塞 epoll LT echo
+│   ├── echo_reactor.cpp         # Day 4–9：单线程 Reactor（历史协议）
+│   ├── day14_echo_server.cpp    # 业务线程池版 echo
+│   ├── day14_bench.cpp          # 一发一收压测客户端
+│   ├── day15_timer_test.cpp     # TimerQueue 验收
+│   ├── day16_heartbeat_server.cpp   # 历史：裸文本心跳服务端
+│   ├── day16_heartbeat_client.cpp   # 历史：裸文本心跳客户端
+│   ├── day17_protocol_test.cpp      # 纯解析自测
+│   └── day17_framing_server.cpp     # Day 17 帧协议服务端
 ├── tests/
 └── scripts/
+    ├── day14_qps_matrix.sh
+    ├── day15_timer_strace.sh
+    ├── day16_heartbeat_check.sh
+    └── day17_framing_check.py
 ```
 
 ---
 
 ## 架构设计
 
-### Reactor 单线程模型
+### 当前多线程 Reactor
 
 ```mermaid
-graph TD
-    A[EventLoop] --> B[EpollPoller]
-    B --> C[epoll_wait]
-    C --> D{事件就绪}
-    D -->|新连接| E[Acceptor]
-    D -->|可读| F[TcpConnection]
-    D -->|可写| G[TcpConnection]
-    E --> H[创建 TcpConnection]
-    F --> I[读入 Buffer]
-    I --> J[业务回调]
-    G --> K[输出 Buffer]
+flowchart TD
+    M["Main EventLoopAcceptor：只负责 accept4"] -->|"runInLoop 投递新连接"| S1["Sub EventLoop 1EpollPoller + TimerQueue + eventfd"]
+    M -->|"runInLoop 投递新连接"| S2["Sub EventLoop NEpollPoller + TimerQueue + eventfd"]
+    S1 --> C1["TcpConnection（归属固定）inputBuffer_ / outputBuffer_"]
+    S2 --> C2["TcpConnection（归属固定）inputBuffer_ / outputBuffer_"]
+    C1 --> R["handleRead → TcpServer::onMessage"]
+    R --> F["while decodeFrame长度前缀 + TLV 校验"]
+    F -->|"Ping TLV"| P["io 线程直接回 Pong不进业务池"]
+    F -->|"Data TLV：拷贝 Value"| B["业务线程池computeCallback_"]
+    B -->|"runInLoop 回投"| W["编码响应帧TcpConnection::send → EPOLLOUT"]
+    P --> W
 ```
 
-### 多线程 Reactor 模型（规划中）
+当前实现的几条不变式：
+
+- 主 loop 的 `Acceptor` 只负责接入；新连接按轮询分给某个 sub `EventLoop`，建立后归属固定，不迁移。
+- 每个 sub `EventLoop` 有独立的 `epoll_wait`、`TimerQueue`、任务队列和 `eventfd` 唤醒。
+- 连接对象只由所属 io 线程读写；跨线程不直接操作连接，统一用 `runInLoop / queueInLoop` 投递动作，再通过 `eventfd` 唤醒目标 loop。
+- 业务线程池只接受值（如 `std::string`）和 `weak_ptr`；算完后通过 `runInLoop` 回投到连接所属 io 线程，才调用 `send()`。
+- `TimerQueue` 用最小堆管理定时器，用 `timerfd` 把到期时间转成 epoll 事件；回调在所属 `EventLoop` 线程执行。
+- 所有 fd 使用非阻塞 IO；发送不假设一次写完，由输出缓冲和 `EPOLLOUT` 处理。
+
+### Day 17 数据流
 
 ```text
-                    +-------------------+
-                    |   Main EventLoop  |
-                    |   (Acceptor)      |
-                    +---------+---------+
-                              |
-              +---------------+---------------+
-              |                               |
-    +---------v---------+           +---------v---------+
-    |  Sub EventLoop 1  |           |  Sub EventLoop 2  |
-    |  (TcpConnection)  |           |  (TcpConnection)  |
-    +---------+---------+           +---------+---------+
-              |                               |
-              +---------------+---------------+
-                              |
-                    +---------v---------+
-                    |    ThreadPool     |
-                    |  (业务逻辑处理)    |
-                    +-------------------+
+epoll_wait 返回可读
+  → TcpConnection::handleRead：readFd 追加 inputBuffer_、刷新最后活跃时间
+  → TcpServer::onMessage
+      → while (decodeFrame)：完整帧才消费，半包保留等下一次可读
+          → Ping TLV：io 线程直接编码 Pong 帧并 send
+          → Data TLV：Value 拷贝后交给业务回调 / 线程池
+              → computeCallback_ 返回响应
+              → runInLoop 回投 io 线程
+              → encodeFrame(Data TLV) → conn->send → 输出缓冲 / EPOLLOUT
+          → 协议错误：protocolErrors_++ → 日志 → conn->shutdown() → 统一关闭路径
 ```
 
 ---
 
 ## 协议设计
 
-### 长度前缀协议
+### 帧格式：4 字节长度前缀 + TLV payload
 
 ```text
-+----------+------------------+
-| 4 bytes  |     payload      |
-| length   |   body (JSON等)  |
-+----------+------------------+
+帧：
++----------------------------+----------------------------------------------+
+| length：4 字节，网络字节序  | payload：length 字节，至少包含一个 TLV        |
++----------------------------+----------------------------------------------+
+
+payload 内的 TLV：
++------------+------------------+----------------------+
+| Type：1 B  | Len：2 B，网络序  | Value：Len 字节       |
++------------+------------------+----------------------+
 ```
 
-- 网络字节序
-- `length` 仅表示 payload 长度
-- 最大包限制，防止恶意超大包
-- 处理半包、粘包、异常长度
+- 帧头 `length` 是 `uint32_t` 大端，**只表示 payload 长度**，不包含自身 4 字节。
+- `payload` 长度合法范围：`3 ≤ length ≤ 65536`；`payload` 必须由完整 TLV 刚好铺满，不允许半截 TLV 或尾部残余。
+- TLV 的 `Len` 是 `uint16_t` 大端，**只表示 Value 长度**，不包含 Type 和 Len；单 TLV 的 Value 最大 65533 字节。
+- Type 是本项目自定义编号：
+
+| Type | 含义  | Len | Value |
+| --- | --- | --- | --- |
+| `0x01` | Ping 心跳请求 | 必须为 0 | 空   |
+| `0x02` | Pong 心跳响应 | 必须为 0 | 空   |
+| `0x10` | Data 业务数据 | 0 ～ 65533 | 业务字节，可含 `0x00`、`0x0A` |
+| 其他  | 未定义 | 结构合法时忽略 | 前向兼容 |
+
+一帧可以包含多个 TLV：每个 Ping 立即回一个 Pong，每个 Data 各自作为一条业务请求并得到一个 Data 响应；业务线程池并发处理时，多个 Data 的响应顺序不被保证。
+
+这套 TLV 格式给设备接入 / 上报场景留了扩展位：以后新增设备状态、控制命令等字段时分配新的 Type 即可，旧接收端可以按 Len 跳过不认识的字段；目前只实现了 Ping、Pong、Data 三种。
+
+十六进制示例：
+
+```text
+Ping  = 00 00 00 03 01 00 00
+Pong  = 00 00 00 03 02 00 00
+Data "hi" = 00 00 00 05 10 00 02 68 69
+```
+
+### 解码规则
+
+- `decodeFrame(Buffer&)` 返回三种状态：`kFrame`（完整帧，消费 `4 + length` 字节）、`kNeedMore`（不完整，不消费）、`kProtocolError`（非法，不消费，由调用方关闭连接）。
+- 先读 4 字节头并做 `ntohl`，立即检查长度范围；超限只凭 4 字节头就拒绝，不等待正文，也不按对端声明的长度分配内存。
+- 合法但正文未到齐时返回 `kNeedMore`，字节原样留在 `Buffer`，等下一次 `EPOLLIN`，不在 io 线程阻塞等包。
+- `onMessage` 用 `while` 连续拆帧：一次 `recv` 里的多帧全部处理；每个完整帧消费后继续下一帧。
+- 解析 TLV 时检查 `Len <= 当前 payload 剩余字节数`；结构校验、已定义控制字段校验全部通过才消费并派发。
+- 协议错误走 `conn->shutdown()` 的统一关闭路径，不抛异常、不裸 `close(fd)`。
 
 ### 心跳机制
 
-- 客户端定时发送 `ping`
-- 服务端回复 `pong`
-- 服务端维护连接最后活跃时间
-- 超时未活跃则关闭连接
-- 由定时器驱动，禁止在 EventLoop 中 `sleep`
+- 客户端周期性发送 **Ping TLV**，服务端在 io 线程直接回复 **Pong TLV**，不经过业务线程池，慢业务不拖住心跳。
+- 心跳是帧协议的一部分：Day 16 的裸文本 `ping\n` / `pong\n` 不再兼容。
+- `TcpConnection` 用单调时钟 `steady_clock` 记录最后一次收到对端字节的时间 `lastActiveTime_`；每次 `handleRead` 读到字节就刷新。
+- 每个 `EventLoop` 通过 `runEvery` 注册扫描器，只扫描本线程负责的连接表，不加锁；超时后复用 `shutdown → handleClose → remove/close/closeCallback` 正常关闭。
+- 当前空闲超时按“是否收到对端字节”判断，属于**字节级**活性；它不等于 TCP keepalive，也不能单独防御 slowloris 慢速发送。
+
+---
+
+## 已有验收与压测记录
+
+### Day 17：分帧层验收
+
+- `day17_protocol_test`：14 个断言，覆盖线格式、三帧粘包、每一个字节切点的半包、65536 上限、零长度 / 超上限 / TLV 越界 / 非空控制字段等。
+- `scripts/day17_framing_check.py`：19 个端到端检查，覆盖 Ping/Pong、一次发 3 帧、8 个半包切点、二进制 Value、65536 边界、7 种非法输入关闭、心跳保持、静默超时、服务端不崩溃。
+- 参考实现的期望统计：`frames=24 errors=7`、`pings=11 idleClosed=1`；若修改测试用例，需同步重算期望值。
+
+### Day 12：多线程 Reactor 验收（历史阶段）
+
+- 6 连接 × 50 轮 × 1400B 并发 echo：`ok=50 mismatch=0`（6/6 通过）
+- 3 个 IO 线程轮询分配：连接数 2/2/2
+- 每条连接 `fd → epfd → tid` 全程不变（归属固定，不迁移）
+- Day 12 当时遗留的新连接注册延迟 ≤1000ms 问题，已在 Day 13 用 `eventfd` + `runInLoop` 消除
+
+### Day 14：线程池对照压测（历史阶段）
+
+> 这些数字是 Day 14 的 **未分帧 echo + 5ms 模拟业务耗时** 结果，不是 Day 17 帧协议版本的性能成绩；分帧后的最终压测留到 Day 18。环境是 x86_64 WSL2 本机环回，也不能当作 ARM 开发板或真实嵌入式设备的性能数据。
+
+环境：WSL2 Ubuntu、8 核、`-O2`（`REACTOR_SAN=none`）、本机环回、客户端与服务端同机  
+（**客户端可能先到顶，数字只代表这套组合**）。
+
+业务：echo + 5ms 模拟耗时（`sleep` 型，等待型业务）。
+
+| 组   | io  | biz | 并发  | QPS | p50 | p99 | 判定  |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| A   | 2   | 0   | 8   | 356 | 16.97ms | 34.47ms | PASS |
+| B   | 2   | 6   | 8   | 1090 | 5.85ms | 11.15ms | PASS |
+| C   | 4   | 0   | 8   | 721 | 11.12ms | 11.60ms | PASS |
+| D   | 4   | 6   | 8   | 1085 | 5.84ms | 11.11ms | PASS |
+
+复现：
+
+```bash
+cmake -S . -B build-none -DREACTOR_SAN=none && cmake --build build-none -j4
+./scripts/day14_qps_matrix.sh 8 300 64 5000
+```
+
+当时得到的结论：业务耗时 5ms 时，吞吐上限 ≈ `池线程数 / 5ms`；把业务留在 io 线程里，上限 ≈ `io线程数 / 5ms`，且会拖慢同 loop 的所有连接。该结论对应“等待型业务”模型，不代表 CPU 密集业务。
 
 ---
 
 ## 调试记录
 
-详见 [`docs/debug-log.md`](docs/debug-log.md)。
+详见 [`docs/debug-log.md`](docs/debug-log.md)，重点记录能复现、能定位、能验证的真实问题：
 
-记录内容示例：
-
-- 段错误排查：GDB backtrace + ASan
-- 内存泄漏：Valgrind 报告分析
-- 多线程竞态：TSan 或日志定位
-- epoll ET 模式漏读导致连接卡死
+- Day 17：删掉 TLV 内层 Len 边界检查，ASan 报 `heap-buffer-overflow`
+- Day 16：心跳扫描时边遍历连接表边 `shutdown`，close 回调 erase 当前节点，ASan 报 `heap-use-after-free`
+- Day 15：`timerfd` 到期后未及时读取 / 重装，`epoll_wait` 立即返回，CPU 接近 100%
+- 其他阶段的 GDB backtrace、ASan / UBSan、TSan 与 strace 排查
 
 ---
 
@@ -202,17 +355,21 @@ graph TD
 
 ---
 
-## TODO
+## 下一步
 
-- [ ] 完成非阻塞 epoll LT echo server
-- [ ] 重构为单线程 Reactor
-- [ ] 引入线程池，实现多线程 Reactor
-- [ ] 实现定时器与心跳
-- [ ] 实现长度前缀协议
-- [ ] 编写压测脚本，统计 QPS / 连接数 / 瓶颈
-- [ ] 完善 README 架构图与文档
-- [ ] 11 月接入游戏业务层：登录、匹配、AOI、状态同步
-- [ ] 11 月接入 Redis / MySQL
+### Day 18：压测与收尾
+
+- [ ] 写压测脚本：多连接、定速 / 闭环，统计连接数、QPS、P50 / P99
+- [ ] 在 Day 17 协议上重测，记录真实数字及复现条件（CPU、构建类型、payload、连接数、发包模式）
+- [ ] README 补最终架构图、压测结果、运行方法、进度与 TODO
+- [ ] 整理 `docs/debug-log.md`，确保至少一条完整真实排障记录
+- [ ] 能讲清当前瓶颈与定位方法，不把 Day 14 的旧数字当 Day 17 成绩
+
+### 面向嵌入式方向的后续可选扩展（尚未开始）
+
+- [ ] 把 TLV 扩展为设备接入 / 上报 / 控制协议：定义状态上报、参数设置等 Type 及对应单元测试
+- [ ] 若时间允许：交叉编译到 ARM Linux 开发板，跑通协议测试并记录内存、CPU 与延迟，和 WSL2 结果分开报告
+- [ ] 补齐目标岗位要求但本项目未覆盖的知识：UART / I2C / SPI / CAN、设备树、RTOS 或内核驱动基础（不写进本项目的已完成项）
 
 ---
 
@@ -224,6 +381,8 @@ graph TD
 - 《深入理解计算机系统》（CSAPP）
 - muduo 网络库源码（仅参考设计，不照抄）
 - 小林 coding 图解网络
+- 《UNIX 环境高级编程》（APUE）
+- 《Linux / UNIX 系统编程手册》
 - 代码随想录
 
 ---
@@ -237,38 +396,3 @@ graph TD
 ## License
 
 MIT License
-
----
-
-## 验收（Day 12）
-
-- 6 连接 × 50 轮 × 1400B 并发 echo：`ok=50 mismatch=0`（6/6 通过）
-- 3 个 IO 线程轮询分配：连接数 2/2/2
-- 每条连接 `fd → epfd → tid` 全程不变（归属固定，不迁移）
-- 已知债：新连接注册延迟 ≤1000ms，Day 13 用 eventfd 消除
-
-## 压测（Day 14）
-
-环境：WSL2 Ubuntu、8 核、`-O2`（`REACTOR_SAN=none`）、本机环回、客户端与服务端同机
-（**客户端可能先到顶，数字只代表这套组合**）。
-
-业务：echo + 5ms 模拟耗时（`sleep` 型，等待型业务）。
-
-| 组 | io | biz | 并发 | QPS | p50 | p99 | 判定 |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| A | 2 | 0 | 8 | 356 | 16.97ms | 34.47ms | PASS |
-| B | 2 | 6 | 8 | 1090 | 5.85ms | 11.15ms | PASS |
-| C | 4 | 0 | 8 | 721 | 11.12ms | 11.60ms | PASS |
-| D | 4 | 6 | 8 | 1085 | 5.84ms | 11.11ms | PASS |
-
-复现：
-
-```bash
-cmake -S . -B build-none -DREACTOR_SAN=none && cmake --build build-none -j4
-./scripts/day14_qps_matrix.sh 8 300 64 5000
-```
-
-结论：业务耗时 5ms 时，吞吐上限 = `池线程数 / 5ms`；把业务留在 io 线程里，
-上限就变成 `io线程数 / 5ms`，且会拖慢同 loop 的所有连接。
-
-

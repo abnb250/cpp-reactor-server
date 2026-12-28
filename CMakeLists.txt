@@ -34,6 +34,7 @@ add_library(reactor_net
     src/net/EventLoopThread.cpp
     src/net/EventLoopThreadPool.cpp
     src/net/TcpServer.cpp
+    src/net/Protocol.cpp
 )
 
 add_executable(reactor_skeleton examples/reactor_skeleton.cpp)
@@ -100,3 +101,9 @@ target_link_libraries(day16_heartbeat_server PRIVATE reactor_net)
 
 add_executable(day16_heartbeat_client examples/day16_heartbeat_client.cpp)
 target_link_libraries(day16_heartbeat_client PRIVATE Threads::Threads)
+
+add_executable(day17_protocol_test examples/day17_protocol_test.cpp)
+target_link_libraries(day17_protocol_test PRIVATE reactor_net)
+
+add_executable(day17_framing_server examples/day17_framing_server.cpp)
+target_link_libraries(day17_framing_server PRIVATE reactor_net)
