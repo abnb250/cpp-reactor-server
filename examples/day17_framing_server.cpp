@@ -27,11 +27,14 @@ int main(int argc, char** argv) {
         (argc > 2) ? static_cast<std::size_t>(std::atoi(argv[2])) : 2;
     const double heartbeatSeconds = (argc > 3) ? std::atof(argv[3]) : 2.0;
     const int runSeconds = (argc > 4) ? std::atoi(argv[4]) : 0;
+    // day18 补丁
+    const std::size_t bizThreads =
+    (argc > 5) ? static_cast<std::size_t>(std::atoi(argv[5])) : 2;
 
     reactor::EventLoop baseLoop;
     reactor::TcpServer server(&baseLoop, port, ioThreads, "frame17");
     server.setHeartbeatTimeout(heartbeatSeconds);
-    server.setBusinessThreadCount(2);
+    server.setBusinessThreadCount(bizThreads);   // day18修改
     // Data 的 Value 原样返回。输入/输出都经过 encodeFrame，长度与 TLV 头由协议层补。
     server.setComputeCallback([](const std::string& req) { return req; });
     server.setConnectionCallback(
@@ -41,8 +44,9 @@ int main(int argc, char** argv) {
                         conn->peerAddrString().c_str());
         });
 
-    std::printf("[demo] port=%d io=%zu heartbeat=%.2fs framing=length-prefix+TLV\n",
-                port, ioThreads, heartbeatSeconds);
+    // day18 顺手把启动日志补全，便于把服务端配置和客户端日志放一起存档：
+    std::printf("[demo] port=%d io=%zu heartbeat=%.2fs biz=%zu framing=length-prefix+TLV\n",
+            port, ioThreads, heartbeatSeconds, bizThreads);
     server.start();
 
     std::thread killer;

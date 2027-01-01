@@ -825,3 +825,88 @@ std::string(payload + offset, valueLength) 从 7 字节 Buffer 的 value 位置�
 [protocol] reject ... reason=TLV value length 65535 exceeds remaining payload 0
 day17_protocol_test 的 reject-tlv-length-overflow 与
 scripts/day17_framing_check.py 的 reject and close: inner TLV len 0xffff > remaining payload 均 PASS。
+
+---
+
+## Day 18：关闭心跳超时后，压测统计不打印，服务端日志无法交叉核对
+
+### 现象
+
+`heartbeatSec=0` 的 `-O2` 压测构建中，客户端正常完成，输出 `RESULT PASS`，服务端也正常处理请求；但服务端 `stop()` 后执行：
+
+```bash
+grep -E '\[protocol\] stats|\[heartbeat\] stats' /tmp/day18_server.log
+```
+
+没有任何输出。日志里缺少 `frames=... errors=...` 与 `timeout=... pings=... idleClosed=...`，因此无法用服务端完成帧数核对客户端自报的 `sent/ok`。这不是服务端崩溃或协议解析失败，而是统计观测缺失。
+
+### 最小复现
+
+环境：WSL2 Ubuntu 24.04.4 LTS，x86_64，g++ 13.3.0，`build-none`（`-O2`，无 sanitizer）。
+
+```bash
+cmake -S . -B build-none -DREACTOR_SAN=none
+cmake --build build-none -j"$(nproc)"
+```
+
+终端 A（必须等 `runSeconds` 到点自然退出；按 Ctrl+C 不会执行 `stop()`）：
+
+```bash
+./build-none/bin/day17_framing_server 9417 2 0 30 2 | tee /tmp/day18_server.log
+```
+
+终端 B：
+
+```bash
+python3 scripts/day18_load.py --port 9417 --conns 16 --rate 500 \
+  --duration 5 --warmup 1 --payload 64 --timeout-ms 2000
+```
+
+客户端预期 `sent=2500 ok=2500 timeout=0`、`RESULT PASS`；此时 `grep` 两条 stats 无输出。
+
+### 定位过程与证据
+
+1. 先确认服务端确实已经自然退出，不是还在运行或统计尚未打印；`/tmp/day18_server.log` 非空，客户端请求也确实完成。
+2. 查 `stop()` 源码：
+
+```bash
+grep -n '\[protocol\] stats\|\[heartbeat\] stats' src/net/TcpServer.cpp
+grep -nA45 'void TcpServer::stop' src/net/TcpServer.cpp
+```
+
+两行 `printf` 都位于同一个 `if` 内：
+
+```cpp
+if (heartbeatTimeout_ > 0.0) {
+    std::printf("[heartbeat] stats: timeout=%.2fs pings=%llu idleClosed=%llu\n", ...);
+    // Day17 新增的打印被放进了这个分支
+    std::printf("[protocol] stats: frames=%llu errors=%llu\n", ...);
+}
+```
+
+3. Day18 为了关闭空闲扫描，传入 `heartbeatSec=0`，`heartbeatTimeout_` 为 0，因此整个分支被跳过；`heartbeatSec>0` 时同一份代码又能打印。对照行为把问题定位到打印的条件，而不是 `framesReceived_` / `protocolErrors_` 计数或协议路径。
+
+### 根因
+
+Day17 把 `[protocol] stats` 的打印放进了 Day16 原有的 `if (heartbeatTimeout_ > 0.0)` 里。打印统计不应该依赖是否启用心跳扫描：`heartbeatSec=0` 是合法的性能实验配置，正需要打印 `timeout=0.00s pings=0 idleClosed=0` 以及协议帧计数。
+
+### 修复
+
+在 `TcpServer::stop()` 中只移除包住两条 `printf` 的 `if (heartbeatTimeout_ > 0.0)`，让 `[heartbeat] stats` 和 `[protocol] stats` 始终打印。**不要改** `setHeartbeatTimeout()` 和扫描器注册处的判断，也不要改变零超时的语义。
+
+### 回归验证
+
+重新 `cmake --build build-none -j"$(nproc)"`，按最小复现命令重跑并等自然退出：
+
+```bash
+grep -E '\[protocol\] stats|\[heartbeat\] stats' /tmp/day18_server.log
+```
+
+实际输出：
+
+```text
+[heartbeat] stats: timeout=0.00s pings=0 idleClosed=0
+[protocol] stats: frames=3000 errors=0
+```
+
+`frames=3000 = rate 500 × (warmup 1s + duration 5s)`，与 500 条预热 + 2500 条正式请求吻合；`errors=0`。修复只移动日志打印，不改变协议处理、心跳扫描或业务线程池路径；原有 `day17_protocol_test` 与 `day17_framing_check.py` 的通过结论不受影响。
